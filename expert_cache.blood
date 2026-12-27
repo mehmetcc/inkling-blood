@@ -69,9 +69,17 @@ pub fn expert_cache_new(
     layers: Vec<LayerExpertDesc>,
     max_bytes: u64,
 ) -> ExpertCache {
+    expert_cache_new_with_metal(layers, max_bytes, false)
+}
+
+pub fn expert_cache_new_with_metal(
+    layers: Vec<LayerExpertDesc>,
+    max_bytes: u64,
+    use_metal: bool,
+) -> ExpertCache {
     let min_slab: u64 = 0
     for i in 0..layers.len() {
-        let sb = layers[i].gate_up_stride_bytes + layers[i].down_stride_bytes
+        let sb = expert_resident_bytes(layers[i], use_metal)
         if sb > min_slab {
             min_slab = sb
         }
@@ -83,23 +91,13 @@ pub fn expert_cache_new(
         max_bytes: max_bytes,
         min_slab_bytes: min_slab,
         resident_bytes: 0,
-        use_metal: false,
+        use_metal: use_metal,
         clock: 0,
         hits: 0,
         misses: 0,
         evictions: 0,
         bytes_read: 0,
     }
-}
-
-pub fn expert_cache_new_with_metal(
-    layers: Vec<LayerExpertDesc>,
-    max_bytes: u64,
-    use_metal: bool,
-) -> ExpertCache {
-    let ec = expert_cache_new(layers, max_bytes)
-    ec.use_metal = use_metal
-    ec
 }
 
 /// Release all persistent Metal buffers held by resident expert slabs.
@@ -217,7 +215,7 @@ pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_id
     }
 
     let desc = cache.layers[layer_idx]
-    let need_bytes = desc.gate_up_stride_bytes + desc.down_stride_bytes
+    let need_bytes = expert_resident_bytes(desc, cache.use_metal)
     if need_bytes > cache.max_bytes {
         fail GgufError { msg: "expert cache budget (${cache.max_bytes} bytes) is smaller than one expert slab ($need_bytes bytes)" }
     }
@@ -238,9 +236,12 @@ pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_id
     let gu_mtl = if cache.use_metal { metal_register_matrix(desc.gate_up_ty, gu_raw, desc.gate_up_cols) } else { 0 }
     let dn_mtl = if cache.use_metal { metal_register_matrix(desc.down_ty, dn_raw, desc.down_cols) } else { 0 }
 
+    let resident = gu_raw.len() + dn_raw.len()
+        + (if gu_mtl != 0 { gu_raw.len() } else { 0 })
+        + (if dn_mtl != 0 { dn_raw.len() } else { 0 })
     cache.misses += 1
-    cache.bytes_read += need_bytes
-    cache.resident_bytes += need_bytes
+    cache.bytes_read += gu_raw.len() + dn_raw.len()
+    cache.resident_bytes += resident
 
     let new_idx = cache.slabs.len()
     cache.slabs.push(ExpertSlab {
@@ -252,9 +253,14 @@ pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_id
         down_bytes: move dn_raw,
         gate_up_mtl: gu_mtl,
         down_mtl: dn_mtl,
-        byte_len: need_bytes,
+        byte_len: resident,
         last_used: tick,
     })
     cache.key_to_idx.insert(k, new_idx)
     new_idx
+}
+
+fn expert_resident_bytes(desc: LayerExpertDesc, metal: bool) -> u64 {
+    resident_weight_bytes(desc.gate_up_ty, desc.gate_up_stride_bytes, metal) +
+        resident_weight_bytes(desc.down_ty, desc.down_stride_bytes, metal)
 }

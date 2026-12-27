@@ -318,9 +318,14 @@ pub fn KvCache.read_head_window(
 ) {
     let mode = cache.mode
     let rb = cache.row_bytes
-    let n_kv = cache.n_embd_kv
     let hd = cache.head_dim
     let h_off = kv_head * hd
+    let blocked = mode == KvQuantMode.Q4_0 || mode == KvQuantMode.Q8_0
+    let first = if blocked { (h_off / 32) * 32 } else { h_off }
+    let skip = h_off - first
+    let channels = skip + hd
+    let byte_off = kv_row_bytes(first, mode)
+    let byte_len = kv_row_bytes(channels, mode)
     let is_swa = cache.slots[il].is_swa
     let cap = cache.slots[il].cap_tokens
 
@@ -330,18 +335,18 @@ pub fn KvCache.read_head_window(
         if is_swa {
             let ring_idx = pos % cap
             let off = ring_idx * rb
-            unpack_kv_vec(cache.slots[il].ring_k[off..(off + rb)], mode, n_kv, mut k_row_tmp)
-            unpack_kv_vec(cache.slots[il].ring_v[off..(off + rb)], mode, n_kv, mut v_row_tmp)
+            unpack_kv_vec(cache.slots[il].ring_k[(off + byte_off)..(off + byte_off + byte_len)], mode, channels, mut k_row_tmp)
+            unpack_kv_vec(cache.slots[il].ring_v[(off + byte_off)..(off + byte_off + byte_len)], mode, channels, mut v_row_tmp)
         } else {
             let page_idx = pos / KV_PAGE_TOKENS
             let page_off = (pos % KV_PAGE_TOKENS) * rb
-            unpack_kv_vec(cache.slots[il].pages[page_idx].k_data[page_off..(page_off + rb)], mode, n_kv, mut k_row_tmp)
-            unpack_kv_vec(cache.slots[il].pages[page_idx].v_data[page_off..(page_off + rb)], mode, n_kv, mut v_row_tmp)
+            unpack_kv_vec(cache.slots[il].pages[page_idx].k_data[(page_off + byte_off)..(page_off + byte_off + byte_len)], mode, channels, mut k_row_tmp)
+            unpack_kv_vec(cache.slots[il].pages[page_idx].v_data[(page_off + byte_off)..(page_off + byte_off + byte_len)], mode, channels, mut v_row_tmp)
         }
         let d_off = i * hd
         for d in 0..hd {
-            k_out[d_off + d] = k_row_tmp[h_off + d]
-            v_out[d_off + d] = v_row_tmp[h_off + d]
+            k_out[d_off + d] = k_row_tmp[skip + d]
+            v_out[d_off + d] = v_row_tmp[skip + d]
         }
     }
 }

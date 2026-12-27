@@ -241,6 +241,9 @@ fn check_tensor_supported(ti: TensorInfo) fails { GgufError } {
     if ti.ty == GgmlType.Unknown {
         fail GgufError { msg: "unsupported GGML tensor type ${ti.raw_ty_id} for tensor '${ti.name}'" }
     }
+    if ti.dims.len() == 0 || ti.dims[0] % ggml_block_size(ti.ty) != 0 {
+        fail GgufError { msg: "incomplete quantization block in tensor '${ti.name}'" }
+    }
 }
 
 fn check_dims_2d(ti: TensorInfo, exp_ne0: u64, exp_ne1: u64) fails { GgufError } {
@@ -255,7 +258,7 @@ fn check_dims_3d(ti: TensorInfo, exp_ne0: u64, exp_ne1: u64, exp_ne2: u64) fails
     }
 }
 
-fn load_qmat(fd: std.os.Fd, idx: GgufIndex, name: str, exp_rows: u64, exp_cols: u64, use_metal: bool) -> QuantMatrix needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+fn load_qmat(fd: std.os.Fd, idx: GgufIndex, name: str, exp_rows: u64, exp_cols: u64, use_metal: bool, mut handles: Vec<u64>) -> QuantMatrix needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     let .Some(ti) = idx.tensors.get_view(name) else {
         fail GgufError { msg: "missing required tensor: $name" }
     }
@@ -267,16 +270,22 @@ fn load_qmat(fd: std.os.Fd, idx: GgufIndex, name: str, exp_rows: u64, exp_cols: 
     }
     let data = gguf_read_tensor(fd, ti)?
     let h = if use_metal { metal_register_matrix(ti.ty, data, exp_cols) } else { 0 }
+    if h != 0 { handles.push(h) }
     QuantMatrix { ty: ti.ty, n_rows: exp_rows, n_cols: exp_cols, data: move data, mtl_handle: h }
 }
 
-fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, exp_elems: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, axes: [u64]) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
     let .Some(ti) = idx.tensors.get_view(name) else {
         fail GgufError { msg: "missing required tensor: $name" }
     }
     check_tensor_supported(ti)?
-    if ti.n_elems != exp_elems {
-        fail GgufError { msg: "tensor '$name' element count mismatch: expected $exp_elems, got ${ti.n_elems}" }
+    if ti.dims.len() != axes.len() {
+        fail GgufError { msg: "tensor '$name' rank mismatch" }
+    }
+    for axis in 0..axes.len() {
+        if ti.dims[axis] != axes[axis] {
+            fail GgufError { msg: "tensor '$name' axis $axis mismatch" }
+        }
     }
     let raw = gguf_read_tensor(fd, ti)?
     match ti.ty {
@@ -306,6 +315,10 @@ fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, exp_elems: u64) -> Vec
         },
         _ => fail GgufError { msg: "tensor '$name' expected F32/F16/BF16, got ${ggml_type_name(ti.ty)} (type ${ti.raw_ty_id})" },
     }
+}
+
+fn matrix_resident_bytes(m: QuantMatrix) -> u64 {
+    if m.mtl_handle != 0 { 2 * m.data.len() } else { m.data.len() }
 }
 
 fn empty_qmat() -> QuantMatrix {
@@ -350,7 +363,7 @@ pub fn InklingModel.release_metal(mut model: InklingModel) needs { MetalHost } {
 pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     let idx = gguf_open(path)?
     let cfg = parse_inkling_config(idx)?
-    let tokenizer = tokenizer_from_gguf(idx, cfg.vocab_size_unpadded)
+    let tokenizer = tokenizer_from_gguf(idx, cfg.vocab_size_unpadded)?
     let use_metal = backend == BackendKind.Metal
 
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
@@ -366,13 +379,17 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
     let n_exp = cfg.n_experts
     let n_ff = cfg.n_ff_exp
 
-    let tok_embd = load_qmat(fd, idx, "token_embd.weight", cfg.vocab_size_padded, d, false)?
-    let tok_norm = load_f32_vec(fd, idx, "token_embd_norm.weight", d)?
-    let output = load_qmat(fd, idx, "output.weight", cfg.vocab_size_padded, d, use_metal)?
-    let output_norm = load_f32_vec(fd, idx, "output_norm.weight", d)?
-    let output_res_query = load_f32_vec(fd, idx, "output_res_query.weight", d)?
+    let handles: Vec<u64> = []
+    errdefer {
+        for h in 0..handles.len() { metal_release_buffer(handles[h]) }
+    }
+    let tok_embd = load_qmat(fd, idx, "token_embd.weight", cfg.vocab_size_padded, d, false, mut handles)?
+    let tok_norm = load_f32_vec(fd, idx, "token_embd_norm.weight", [d])?
+    let output = load_qmat(fd, idx, "output.weight", cfg.vocab_size_padded, d, use_metal, mut handles)?
+    let output_norm = load_f32_vec(fd, idx, "output_norm.weight", [d])?
+    let output_res_query = load_f32_vec(fd, idx, "output_res_query.weight", [d])?
 
-    let pinned: u64 = tok_embd.data.len() + tok_norm.len() * 4 + output.data.len() + output_norm.len() * 4 + output_res_query.len() * 4
+    let pinned: u64 = matrix_resident_bytes(tok_embd) + tok_norm.len() * 4 + matrix_resident_bytes(output) + output_norm.len() * 4 + output_res_query.len() * 4
     let streamed_total: u64 = 0
 
     let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(cfg.n_phys)
@@ -381,23 +398,23 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
     for i in 0..cfg.n_phys {
         let is_swa = cfg.is_swa_phys(i)
         let ext = if is_swa { cfg.sliding_window } else { cfg.n_relative_extent }
-        let wq = load_qmat(fd, idx, "blk.$i.attn_q.weight", n_q, d, use_metal)?
-        let wk = load_qmat(fd, idx, "blk.$i.attn_k.weight", n_kv, d, use_metal)?
-        let wv = load_qmat(fd, idx, "blk.$i.attn_v.weight", n_kv, d, use_metal)?
-        let wo = load_qmat(fd, idx, "blk.$i.attn_output.weight", d, n_q, use_metal)?
-        let wqkv_gate = load_qmat(fd, idx, "blk.$i.attn_gate.weight", n_q, d, use_metal)?
-        let attn_q_clip = load_f32_vec(fd, idx, "blk.$i.attn_q_clip.weight", n_q)?
-        let attn_sink_proj = load_qmat(fd, idx, "blk.$i.attn_sink_proj.weight", cfg.n_head, d, use_metal)?
-        let attn_rel = load_qmat(fd, idx, "blk.$i.attn_rel.weight", n_rel * cfg.n_head, d, use_metal)?
-        let attn_rel_bias = load_f32_vec(fd, idx, "blk.$i.attn_rel_bias.weight", n_rel * ext)?
-        let attn_rel_clip = load_f32_vec(fd, idx, "blk.$i.attn_rel_clip.weight", n_rel * cfg.n_head)?
-        let attn_k_conv = load_f32_vec(fd, idx, "blk.$i.attn_k_conv.weight", n_conv * n_kv)?
-        let attn_v_conv = load_f32_vec(fd, idx, "blk.$i.attn_v_conv.weight", n_conv * n_kv)?
-        let attn_post_conv = load_f32_vec(fd, idx, "blk.$i.attn_post_conv.weight", n_conv * d)?
-        let ffn_post_conv = load_f32_vec(fd, idx, "blk.$i.ffn_post_conv.weight", n_conv * d)?
+        let wq = load_qmat(fd, idx, "blk.$i.attn_q.weight", n_q, d, use_metal, mut handles)?
+        let wk = load_qmat(fd, idx, "blk.$i.attn_k.weight", n_kv, d, use_metal, mut handles)?
+        let wv = load_qmat(fd, idx, "blk.$i.attn_v.weight", n_kv, d, use_metal, mut handles)?
+        let wo = load_qmat(fd, idx, "blk.$i.attn_output.weight", d, n_q, use_metal, mut handles)?
+        let wqkv_gate = load_qmat(fd, idx, "blk.$i.attn_gate.weight", n_q, d, use_metal, mut handles)?
+        let attn_q_clip = load_f32_vec(fd, idx, "blk.$i.attn_q_clip.weight", [cfg.head_dim, cfg.n_head])?
+        let attn_sink_proj = load_qmat(fd, idx, "blk.$i.attn_sink_proj.weight", cfg.n_head, d, use_metal, mut handles)?
+        let attn_rel = load_qmat(fd, idx, "blk.$i.attn_rel.weight", n_rel * cfg.n_head, d, use_metal, mut handles)?
+        let attn_rel_bias = load_f32_vec(fd, idx, "blk.$i.attn_rel_bias.weight", [n_rel, ext])?
+        let attn_rel_clip = load_f32_vec(fd, idx, "blk.$i.attn_rel_clip.weight", [n_rel, cfg.n_head])?
+        let attn_k_conv = load_f32_vec(fd, idx, "blk.$i.attn_k_conv.weight", [n_conv, n_kv])?
+        let attn_v_conv = load_f32_vec(fd, idx, "blk.$i.attn_v_conv.weight", [n_conv, n_kv])?
+        let attn_post_conv = load_f32_vec(fd, idx, "blk.$i.attn_post_conv.weight", [n_conv, d])?
+        let ffn_post_conv = load_f32_vec(fd, idx, "blk.$i.ffn_post_conv.weight", [n_conv, d])?
 
-        pinned += wq.data.len() + wk.data.len() + wv.data.len() + wo.data.len() + wqkv_gate.data.len()
-        pinned += attn_sink_proj.data.len() + attn_rel.data.len()
+        pinned += matrix_resident_bytes(wq) + matrix_resident_bytes(wk) + matrix_resident_bytes(wv) + matrix_resident_bytes(wo) + matrix_resident_bytes(wqkv_gate)
+        pinned += matrix_resident_bytes(attn_sink_proj) + matrix_resident_bytes(attn_rel)
         pinned += (attn_q_clip.len() + attn_rel_bias.len() + attn_rel_clip.len() + attn_k_conv.len() + attn_v_conv.len() + attn_post_conv.len() + ffn_post_conv.len()) * 4
 
         let attn_norm: Vec<f32> = []
@@ -407,49 +424,49 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
         let attn_k_conv_proj = empty_qmat()
         let attn_v_conv_proj = empty_qmat()
         if is_swa {
-            attn_norm = load_f32_vec(fd, idx, "blk.$i.attn_norm.weight", d)?
+            attn_norm = load_f32_vec(fd, idx, "blk.$i.attn_norm.weight", [d])?
             pinned += attn_norm.len() * 4
         } else {
-            attn_q_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_q_inp_norm.weight", d)?
-            attn_k_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_k_inp_norm.weight", d)?
-            attn_v_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_v_inp_norm.weight", d)?
-            attn_k_conv_proj = load_qmat(fd, idx, "blk.$i.attn_k_conv_proj.weight", n_conv * cfg.n_head_kv, d, use_metal)?
-            attn_v_conv_proj = load_qmat(fd, idx, "blk.$i.attn_v_conv_proj.weight", n_conv * cfg.n_head_kv, d, use_metal)?
+            attn_q_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_q_inp_norm.weight", [d])?
+            attn_k_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_k_inp_norm.weight", [d])?
+            attn_v_inp_norm = load_f32_vec(fd, idx, "blk.$i.attn_v_inp_norm.weight", [d])?
+            attn_k_conv_proj = load_qmat(fd, idx, "blk.$i.attn_k_conv_proj.weight", n_conv * cfg.n_head_kv, d, use_metal, mut handles)?
+            attn_v_conv_proj = load_qmat(fd, idx, "blk.$i.attn_v_conv_proj.weight", n_conv * cfg.n_head_kv, d, use_metal, mut handles)?
             pinned += (attn_q_inp_norm.len() + attn_k_inp_norm.len() + attn_v_inp_norm.len()) * 4
-            pinned += attn_k_conv_proj.data.len() + attn_v_conv_proj.data.len()
+            pinned += matrix_resident_bytes(attn_k_conv_proj) + matrix_resident_bytes(attn_v_conv_proj)
         }
 
         let has_arq = i > 0
         let attn_res_query: Vec<f32> = []
         if has_arq {
-            let arq_elems = if is_swa { d } else { d * 3 }
-            attn_res_query = load_f32_vec(fd, idx, "blk.$i.attn_res_query.weight", arq_elems)?
+            let arq_q: u64 = if is_swa { 1 } else { 3 }
+            attn_res_query = load_f32_vec(fd, idx, "blk.$i.attn_res_query.weight", [d, arq_q])?
             pinned += attn_res_query.len() * 4
         }
-        let ffn_res_query = load_f32_vec(fd, idx, "blk.$i.ffn_res_query.weight", d)?
-        let ffn_norm = load_f32_vec(fd, idx, "blk.$i.ffn_norm.weight", d)?
-        let ffn_gate_inp = load_f32_vec(fd, idx, "blk.$i.ffn_gate_inp.weight", d * n_exp)?
+        let ffn_res_query = load_f32_vec(fd, idx, "blk.$i.ffn_res_query.weight", [d])?
+        let ffn_norm = load_f32_vec(fd, idx, "blk.$i.ffn_norm.weight", [d])?
+        let ffn_gate_inp = load_f32_vec(fd, idx, "blk.$i.ffn_gate_inp.weight", [d, n_exp])?
         pinned += (ffn_res_query.len() + ffn_norm.len() + ffn_gate_inp.len()) * 4
 
         let has_bias = idx.tensors.contains("blk.$i.ffn_exp_probs_b.bias")
         let ffn_exp_probs_b: Vec<f32> = []
         if has_bias {
-            ffn_exp_probs_b = load_f32_vec(fd, idx, "blk.$i.ffn_exp_probs_b.bias", n_exp)?
+            ffn_exp_probs_b = load_f32_vec(fd, idx, "blk.$i.ffn_exp_probs_b.bias", [n_exp])?
             pinned += ffn_exp_probs_b.len() * 4
         }
 
         let loop_w = empty_loop_weights()
         if cfg.is_loop_layer(i) {
             let gr = cfg.loop_cfg.gate_rank
-            let mq = load_f32_vec(fd, idx, "blk.$i.loop_msg_query.weight", d * 4)?
+            let mq = load_f32_vec(fd, idx, "blk.$i.loop_msg_query.weight", [d, 4])?
             pinned += mq.len() * 4
             let ctrl_names: Vec<str> = ["q", "k", "v", "ffn"]
             let ctrls: Vec<LoopCtrl> = []
             for c in 0..4u64 {
                 let cn = ctrl_names[c]
-                let dn = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_down.weight", 2 * d * gr)?
-                let gn = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_gain.weight", gr * d)?
-                let fg = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_forget.weight", gr * d)?
+                let dn = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_down.weight", [2 * d, gr])?
+                let gn = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_gain.weight", [gr, d])?
+                let fg = load_f32_vec(fd, idx, "blk.$i.loop_${cn}_ctrl_forget.weight", [gr, d])?
                 pinned += (dn.len() + gn.len() + fg.len()) * 4
                 ctrls.push(LoopCtrl { down: move dn, gain: move gn, forget: move fg })
             }
@@ -469,7 +486,7 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
         check_dims_3d(dn_info, n_ff, d, n_exp)?
         let gu_stride = (2 * n_ff) * ggml_row_bytes(gu_info.ty, d)
         let dn_stride = d * ggml_row_bytes(dn_info.ty, n_ff)
-        streamed_total += n_exp * (gu_stride + dn_stride)
+        streamed_total += n_exp * (resident_weight_bytes(gu_info.ty, gu_stride, use_metal) + resident_weight_bytes(dn_info.ty, dn_stride, use_metal))
 
         descs.push(LayerExpertDesc {
             layer_idx: i,
@@ -1030,6 +1047,10 @@ fn expert_bytes_seeded(n_rows: u64, n_cols: u64, n_exp: u64, seed: f32, scale: f
 
 /// Write a tiny, spec-compliant `inkling2_loop` GGUF v3 file for testing & benchmarking.
 pub fn write_synthetic_inkling_gguf(path: str, expert_ty: GgmlType) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError } {
+    write_synthetic_with_eos(path, expert_ty, 59)?
+}
+
+fn write_synthetic_with_eos(path: str, expert_ty: GgmlType, eos: u64) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError } {
     let d: u64 = 64
     let n_phys: u64 = 6
     let block_size: u64 = 2
@@ -1096,7 +1117,7 @@ pub fn write_synthetic_inkling_gguf(path: str, expert_ty: GgmlType) needs { std.
         GgufWriterKv { key: "inkling2_loop.loop.gate_rank", val: MetaVal.U64(gate_rank) },
         GgufWriterKv { key: "inkling2_loop.loop.varying", val: MetaVal.Bool(false) },
         GgufWriterKv { key: "tokenizer.ggml.tokens", val: MetaVal.StrArr(move toks) },
-        GgufWriterKv { key: "tokenizer.ggml.eos_token_id", val: MetaVal.U64(59) },
+        GgufWriterKv { key: "tokenizer.ggml.eos_token_id", val: MetaVal.U64(eos) },
     ]
 
     let ts: Vec<GgufWriterTensor> = []

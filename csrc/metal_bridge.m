@@ -133,7 +133,7 @@ static id<MTLComputePipelineState> make_pso(id<MTLLibrary> lib, NSString *name) 
     return [g_device newComputePipelineStateWithFunction:fn error:&err];
 }
 
-int32_t inkling_metal_init(void) {
+static int32_t init_device(void) {
     if (g_init_state != 0) {
         return g_init_state == 1 ? 1 : 0;
     }
@@ -172,10 +172,14 @@ int32_t inkling_metal_init(void) {
     }
 }
 
+int32_t inkling_metal_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ init_device(); });
+    return g_init_state == 1;
+}
+
 uint64_t inkling_metal_register_buf(const uint8_t *data, size_t len) {
-    if (g_init_state == 0) {
-        if (!inkling_metal_init()) return 0;
-    }
+    if (!inkling_metal_init()) return 0;
     if (g_init_state != 1 || !data || len == 0) return 0;
     @autoreleasepool {
         id<MTLBuffer> buf = [g_device newBufferWithBytes:data length:len options:MTLResourceStorageModeShared];
@@ -282,7 +286,9 @@ int32_t inkling_metal_gemv_buf(
     if (!w_buf) return 0;
 
     @autoreleasepool {
-        return run_gemv_with_wbuf(pso, w_buf, x_ptr, x_len, out_ptr, out_len, n_rows, n_cols);
+        @synchronized (g_queue) {
+            return run_gemv_with_wbuf(pso, w_buf, x_ptr, x_len, out_ptr, out_len, n_rows, n_cols);
+        }
     }
 }
 
@@ -294,9 +300,7 @@ int32_t inkling_metal_gemv(
     uint32_t n_rows,
     uint32_t n_cols)
 {
-    if (g_init_state == 0) {
-        if (!inkling_metal_init()) return 0;
-    }
+    if (!inkling_metal_init()) return 0;
     if (g_init_state != 1) return 0;
     if (!w_ptr || !x_ptr || !out_ptr || n_rows == 0 || n_cols == 0) return 0;
     if (x_len < n_cols || out_len < n_rows) return 0;
@@ -307,6 +311,8 @@ int32_t inkling_metal_gemv(
     @autoreleasepool {
         id<MTLBuffer> w_buf = [g_device newBufferWithBytes:w_ptr length:w_len options:MTLResourceStorageModeShared];
         if (!w_buf) return 0;
-        return run_gemv_with_wbuf(pso, w_buf, x_ptr, x_len, out_ptr, out_len, n_rows, n_cols);
+        @synchronized (g_queue) {
+            return run_gemv_with_wbuf(pso, w_buf, x_ptr, x_len, out_ptr, out_len, n_rows, n_cols);
+        }
     }
 }

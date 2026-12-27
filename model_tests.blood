@@ -120,6 +120,20 @@ fn run_unsupported_type_and_symlink_tests() -> bool needs { std.sys.Env, std.sys
         return false
     }
 
+    let metal = compute_backend_budget_from_gguf(idx, cfg, 16, 4096, KvQuantMode.Q4_0, true)
+    if metal.streamed_expert_total_bytes != 2 * b_actual.streamed_expert_total_bytes
+        || metal.pinned_weight_bytes <= b_actual.pinned_weight_bytes { return false }
+    let fd = std.sys.Fs.open(real_path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let rejects_axes = try {
+        let _ = load_f32_vec(fd, idx, "blk.0.ffn_gate_inp.weight", [cfg.n_experts, cfg.n_embd])?
+        false
+    } catch {
+        GgufError { msg } => msg.contains("axis"),
+        std.sys.IoError { .. } => false,
+    }
+    if !rejects_axes { return false }
+
     // 2) Unsupported GGML tensor type MUST fail loudly with tensor name & type ID
     let bad_path = tmp.join("bad_ty.gguf")?
     let kvs: Vec<GgufWriterKv> = [
@@ -258,4 +272,47 @@ test "sampler greedy and top-p determinism" {
     let (a, _s1) = sample_logits(logits, 5, sc, sc.seed)
     let (b, _s2) = sample_logits(logits, 5, sc, sc.seed)
     assert a == b
+}
+
+fn first_eos_completion() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, TokenizerHost, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_eos_")?
+    defer { close_tempdir_quiet(move tmp) }
+    let path = tmp.join("eos.gguf")?
+    // On this deterministic fixture the greedy first token for "hello world" is 3 ("inkling").
+    write_synthetic_with_eos(path, GgmlType.Q4_0, 3)?
+    run_inference(path, "hello world", 1, 64, 1, KvQuantMode.Q8_0, BackendKind.Cpu, sampler_greedy())?
+}
+
+test "generation displays empty completion for first sampled eos" {
+    provide { std.sys.Host, MetalHost, TokenizerHost } {
+        let result = first_eos_completion() catch {
+            GgufError { .. } => "failed to load",
+            std.sys.IoError { .. } => "io error",
+        }
+        assert result == ""
+    }
+}
+
+test "quantized rows require complete superblocks" {
+    let ti = TensorInfo {
+        name: "output.weight", dims: [64, 4], ty: GgmlType.Q4_K,
+        raw_ty_id: 12, rel_offset: 0, abs_offset: 0, n_elems: 256, byte_len: 576,
+    }
+    let rejected = try {
+        check_tensor_supported(ti)?
+        false
+    } catch {
+        GgufError { msg } => msg.contains("incomplete quantization block"),
+    }
+    assert rejected
+}
+
+test "streaming budget requires exactly the largest resident slab" {
+    let cfg = inkling_2_mini_config()
+    let base = finalize_memory_budget(cfg, 16, 64, KvQuantMode.Q4_0, 0, 32u64 * 1024 * 1024 * 1024, 1024, 4096)
+    let available = base.expert_cache_budget_bytes
+    let fits = finalize_memory_budget(cfg, 16, 64, KvQuantMode.Q4_0, available - 4096, 16384, 1024, 4096)
+    let short = finalize_memory_budget(cfg, 16, 64, KvQuantMode.Q4_0, available - 4095, 16384, 1024, 4096)
+    assert fits.fits_streaming
+    assert !short.fits_streaming
 }

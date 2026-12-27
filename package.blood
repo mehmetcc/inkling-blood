@@ -4,6 +4,7 @@ Package {
     entry: "inkling.main"
     ffi: Ffi {
         symbols: [
+            "inkling_split_bpe",
             "inkling_metal_init",
             "inkling_metal_register_buf",
             "inkling_metal_release_buf",
@@ -11,7 +12,7 @@ Package {
             "inkling_metal_gemv_buf",
         ]
         macos: Link {
-            c_sources: ["csrc/metal_bridge.m"]
+            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m"]
             c_flags: ["-fobjc-arc", "-O3"]
             frameworks: ["Metal", "Foundation"]
         }

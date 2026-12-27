@@ -83,3 +83,7 @@ pub fn metal_matvec(ty: GgmlType, w_data: [u8], n_rows: u64, n_cols: u64, x: [f3
     }
     MetalHost.gemv(ty_code, w_data, x, mut out, n_rows.to_u32(), n_cols.to_u32()) == 1
 }
+
+fn resident_weight_bytes(ty: GgmlType, bytes: u64, metal: bool) -> u64 {
+    if metal && metal_ty_code(ty) is .Some(_) { 2 * bytes } else { bytes }
+}

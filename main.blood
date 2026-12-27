@@ -36,8 +36,9 @@ fn print_budget_report_val(label: str, cfg: InklingConfig, b: MemoryBudget, ram_
     print_line("  Fits with streaming:   ${b.fits_streaming}")?
 }
 
-fn print_budget_report(cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, 56, 56)
+fn print_budget_report(cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode, metal: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scale: u64 = if metal { 112 } else { 56 }
+    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, scale, scale)
     print_budget_report_val("4-bit preset estimate", cfg, b, ram_gb, ctx_len, kv_mode)?
 }
 
@@ -66,9 +67,10 @@ fn run_inference(
     kv_mode: KvQuantMode,
     backend: BackendKind,
     sampler_cfg: SamplerConfig,
-) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+) -> str needs { std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
     let t0 = std.perf.now_ns()
     let model = load_inkling_model(path, backend)?
+    defer { model.release_metal() }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer {
         std.sys.Fs.close_quiet(move fd)
@@ -80,14 +82,16 @@ fn run_inference(
         model.streamed_expert_total_bytes
     }
     let use_metal = backend == BackendKind.Metal
-    let ec = expert_cache_new_with_metal(model.expert_descs, budget_bytes, use_metal)
+    let ec = if use_metal {
+        expert_cache_new_with_metal(model.expert_descs, budget_bytes, true)
+    } else {
+        expert_cache_new(model.expert_descs, budget_bytes)
+    }
     if budget_bytes < ec.min_slab_bytes && model.expert_descs.len() > 0 {
-        model.release_metal()
         fail GgufError { msg: "expert cache budget ($budget_bytes bytes) is smaller than minimum expert slab (${ec.min_slab_bytes} bytes)" }
     }
     defer {
         ec.release_metal()
-        model.release_metal()
     }
     let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
     let sc = scratch_new(model.cfg, ctx_len)
@@ -135,13 +139,15 @@ fn run_inference(
     let total_req = st.hits + st.misses
     let hit_pct = if total_req > 0 { (st.hits * 100) / total_req } else { 0 }
 
-    print_line("Output: ${model.tokenizer.decode(gen_ids)}")?
+    let completion = model.tokenizer.decode(gen_ids)
+    print_line("Output: $completion")?
     print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_s.to_u64()} tok/s)")?
     print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}")?
     print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)}")?
+    completion
 }
 
-fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
     let tmp = std.r#test.TempDir.with_prefix("inkling_selftest_")?
     defer {
         std.r#test.TempDir.close(move tmp) catch {
@@ -159,7 +165,7 @@ fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.S
     let bname = if use_metal { "metal (M3 unified memory)" } else { "cpu" }
     let eff_backend = if use_metal { BackendKind.Metal } else { BackendKind.Cpu }
     print_line("Running Inkling 2 Mini (inkling2_loop) selftest [backend=$bname, experts=q4_0, kv=q8_0]...")?
-    run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
+    let _ = run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
 }
 
 fn default_model_file(quant: str) -> str {
@@ -235,13 +241,13 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("Usage:")?
     print_line("  inkling download [--quant q4|q3] [--repo REPO] [--file FILE] [--out PATH] [--dry-run]")?
     print_line("  inkling inspect <model.gguf>")?
-    print_line("  inkling budget [model.gguf] [--ram-gb 16] [--ctx 32768] [--kv q4|q8|f16|f32]")?
+    print_line("  inkling budget [model.gguf] [--backend cpu|metal] [--ram-gb 16] [--ctx 32768] [--kv q4|q8|f16|f32]")?
     print_line("  inkling run [model.gguf] [--quant q4|q3] [--no-download] [--prompt TEXT] [--max-tokens N] [--expert-cache-mb M] [--ctx N] [--kv q4|q8|f16|f32] [--backend auto|cpu|metal] [--temp F] [--seed N]")?
     print_line("  inkling selftest [--backend auto|cpu|metal]")?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, MetalHost } {
+    provide { std.sys.Host, MetalHost, TokenizerHost } {
         let args = std.os.args()
         let rc: u8 = try {
             if args.len() == 0 {
@@ -288,11 +294,15 @@ pub fn main() -> u8 {
                     let ram_gb: u64 = 16
                     let ctx_len: u64 = 32768
                     let kv_mode = KvQuantMode.Q4_0
+                    let budget_metal = false
                     let model_path: str = ""
                     let i: u64 = 1
                     while i < args.len() {
                         let a = args[i]
-                        if a == "--ram-gb" && i + 1 < args.len() {
+                        if a == "--backend" && i + 1 < args.len() {
+                            budget_metal = parse_backend_str(args[i + 1]) == BackendKind.Metal
+                            i += 2
+                        } else if a == "--ram-gb" && i + 1 < args.len() {
                             ram_gb = std.num.parse_u64(args[i + 1]) ?? 16
                             i += 2
                         } else if a == "--ctx" && i + 1 < args.len() {
@@ -309,10 +319,14 @@ pub fn main() -> u8 {
                     if model_path.len() > 0 {
                         let idx = gguf_open(model_path)?
                         let cfg = parse_inkling_config(idx)?
-                        let b = compute_memory_budget_from_gguf(idx, cfg, ram_gb, ctx_len, kv_mode)
+                        let b = if budget_metal {
+                            compute_backend_budget_from_gguf(idx, cfg, ram_gb, ctx_len, kv_mode, true)
+                        } else {
+                            compute_memory_budget_from_gguf(idx, cfg, ram_gb, ctx_len, kv_mode)
+                        }
                         print_budget_report_val("actual GGUF tensor sizes", cfg, b, ram_gb, ctx_len, kv_mode)?
                     } else {
-                        print_budget_report(inkling_2_mini_config(), ram_gb, ctx_len, kv_mode)?
+                        print_budget_report(inkling_2_mini_config(), ram_gb, ctx_len, kv_mode, budget_metal)?
                     }
                     0
                 } else if cmd == "run" {
@@ -374,7 +388,7 @@ pub fn main() -> u8 {
                         download_model_if_missing(eff_path, "unsloth/Inkling-2-Mini-GGUF", default_model_file(quant), false)?
                     }
                     let scfg = SamplerConfig { temperature: temp, top_k: 40, top_p: 0.9, seed: seed }
-                    run_inference(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, backend, scfg)?
+                    let _ = run_inference(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, backend, scfg)?
                     0
                 } else if cmd == "selftest" {
                     let backend = BackendKind.Cpu

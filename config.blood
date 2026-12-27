@@ -305,6 +305,7 @@ fn finalize_memory_budget(
     pinned_bytes: u64,
     streamed_total: u64,
     exp_bytes_per_expert: u64,
+    largest_slab: u64,
 ) -> MemoryBudget {
     let ram_total = ram_gb * 1024 * 1024 * 1024
     let os_reserve = if ram_total >= 12u64 * 1024 * 1024 * 1024 {
@@ -342,7 +343,7 @@ fn finalize_memory_budget(
         0
     }
     let cache_budget = if fits_all { streamed_total } else { avail_for_experts }
-    let min_streaming_cache = cfg.n_expert_used * exp_bytes_per_expert
+    let min_streaming_cache = largest_slab
     let fits_stream = cache_budget >= min_streaming_cache
     let experts_per_layer = if exp_bytes_per_expert > 0 && cfg.n_phys > 0 {
         (cache_budget / exp_bytes_per_expert) / cfg.n_phys
@@ -412,7 +413,7 @@ pub fn compute_memory_budget(
     let exp_bytes_per_expert = (exp_params_per_expert * expert_bytes_per_param_x100) / 100
     let streamed_total = cfg.n_phys * cfg.n_experts * exp_bytes_per_expert
 
-    finalize_memory_budget(cfg, ram_gb, ctx_len, kv_mode, pinned_bytes, streamed_total, exp_bytes_per_expert)
+    finalize_memory_budget(cfg, ram_gb, ctx_len, kv_mode, pinned_bytes, streamed_total, exp_bytes_per_expert, exp_bytes_per_expert)
 }
 
 fn is_f32_loaded_tensor(name: str) -> bool {
@@ -437,18 +438,32 @@ pub fn compute_memory_budget_from_gguf(
     ctx_len: u64,
     kv_mode: KvQuantMode,
 ) -> MemoryBudget {
+    compute_backend_budget_from_gguf(idx, cfg, ram_gb, ctx_len, kv_mode, false)
+}
+
+fn compute_backend_budget_from_gguf(idx: GgufIndex, cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode, metal: bool) -> MemoryBudget {
+    let largest: u64 = 0
+    for layer in 0..cfg.n_phys {
+        let slab: u64 = 0
+        for suffix in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+            if idx.tensors.get_view("blk.$layer.$suffix") is .Some(ti) && cfg.n_experts > 0 {
+                slab += resident_weight_bytes(ti.ty, ti.byte_len, metal) / cfg.n_experts
+            }
+        }
+        if slab > largest { largest = slab }
+    }
     let pinned_bytes: u64 = 0
     let streamed_total: u64 = 0
     for i in 0..idx.tensor_order.len() {
         let name = idx.tensor_order[i]
         if idx.tensors.get_view(name) is .Some(ti) {
             if name.ends_with("ffn_gate_up_exps.weight") || name.ends_with("ffn_down_exps.weight") {
-                streamed_total += ti.byte_len
+                streamed_total += resident_weight_bytes(ti.ty, ti.byte_len, metal)
             } else if is_f32_loaded_tensor(name) {
                 // load_f32_vec converts F16/BF16 weights to F32 in RAM
                 pinned_bytes += ti.n_elems * 4
             } else {
-                pinned_bytes += ti.byte_len
+                pinned_bytes += resident_weight_bytes(ti.ty, ti.byte_len, metal && name != "token_embd.weight")
             }
         }
     }
@@ -457,5 +472,5 @@ pub fn compute_memory_budget_from_gguf(
     } else {
         0
     }
-    finalize_memory_budget(cfg, ram_gb, ctx_len, kv_mode, pinned_bytes, streamed_total, exp_bytes_per_expert)
+    finalize_memory_budget(cfg, ram_gb, ctx_len, kv_mode, pinned_bytes, streamed_total, exp_bytes_per_expert, largest)
 }

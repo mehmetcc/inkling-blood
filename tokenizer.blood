@@ -12,6 +12,7 @@ pub struct Tokenizer {
     pub special_tokens: Vec<str>
     pub byte_to_sym: Vec<str>
     pub sym_to_byte: Map<u32, u8>
+    pub inkling_pre: bool
     pub is_byte_bpe: bool
     pub bos_id: u64
     pub eos_id: u64
@@ -88,7 +89,7 @@ fn detect_byte_bpe(idx: GgufIndex, toks: [str], merges_len: u64) -> bool {
     false
 }
 
-pub fn tokenizer_from_gguf(idx: GgufIndex, vocab_size: u64) -> Tokenizer {
+pub fn tokenizer_from_gguf(idx: GgufIndex, vocab_size: u64) -> Tokenizer fails { GgufError } {
     let toks = idx.get_str_arr("tokenizer.ggml.tokens") ?? []
     let tok_map: Map<str, u64> = Map.new()
     let specials: Vec<str> = []
@@ -119,6 +120,11 @@ pub fn tokenizer_from_gguf(idx: GgufIndex, vocab_size: u64) -> Tokenizer {
 
     let (b2s, s2b) = build_byte_tables()
     let is_byte_bpe = detect_byte_bpe(idx, toks, merge_map.len())
+    let pre = idx.get_str("tokenizer.ggml.pre") ?? "gpt2"
+    let inkling_pre = pre == "inkling2" || pre == "inkling" || pre == "gpt-4o"
+    if is_byte_bpe && !inkling_pre && pre != "gpt2" && pre != "gpt-2" {
+        fail GgufError { msg: "unsupported byte-level pre-tokenizer: $pre" }
+    }
     let bos = idx.get_u64("tokenizer.ggml.bos_token_id") ?? 0
     let eos = idx.get_u64("tokenizer.ggml.eos_token_id") ?? (if vocab_size > 1 { 1 } else { 0 })
     let add_bos = idx.get_bool("tokenizer.ggml.add_bos_token") ?? false
@@ -131,83 +137,30 @@ pub fn tokenizer_from_gguf(idx: GgufIndex, vocab_size: u64) -> Tokenizer {
         byte_to_sym: move b2s,
         sym_to_byte: move s2b,
         is_byte_bpe: is_byte_bpe,
+        inkling_pre: inkling_pre,
         bos_id: bos,
         eos_id: eos,
         add_bos: add_bos,
     }
 }
 
-fn is_ascii_letter(b: u8) -> bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+extern service TokenizerHost {
+    fn split(inkling: u32, data: [u8], mut lengths: [u64]) -> u64 = "inkling_split_bpe"
 }
 
-fn is_ascii_digit(b: u8) -> bool {
-    b >= 48 && b <= 57
-}
-
-fn is_ascii_ws(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13
-}
-
-/// Simple byte-level pre-tokenizer matching GPT-2 / Tiktoken word, number,
-/// whitespace, and punctuation boundaries (attaching a single leading space
-/// to the following word or punctuation chunk).
-fn pre_tokenize_chunk(text: str) -> Vec<str> {
+fn pre_tokenize_chunk(text: str, inkling_pre: bool) -> Vec<str> needs { TokenizerHost } {
+    let lengths: Vec<u64> = Vec.with_capacity<u64>(text.len())
+    for _i in 0..text.len() { lengths.push(0) }
+    let kind: u32 = if inkling_pre { 1 } else { 0 }
+    let count = TokenizerHost.split(kind, std.bytes.of_str(text), mut lengths)
     let chunks: Vec<str> = []
-    let n = text.len()
-    let i: u64 = 0
-    while i < n {
-        let start = i
-        let b = text.byte(i)
-        if b == 32 && i + 1 < n {
-            let nb = text.byte(i + 1)
-            if is_ascii_letter(nb) || nb >= 128 {
-                i += 1
-                while i < n {
-                    let cb = text.byte(i)
-                    if is_ascii_letter(cb) || cb >= 128 {
-                        i += 1
-                    } else {
-                        break
-                    }
-                }
-                chunks.push(text[start..i].clone())
-                continue
-            } else if is_ascii_digit(nb) {
-                i += 1
-                while i < n && is_ascii_digit(text.byte(i)) {
-                    i += 1
-                }
-                chunks.push(text[start..i].clone())
-                continue
-            } else if !is_ascii_ws(nb) {
-                i += 2
-                chunks.push(text[start..i].clone())
-                continue
-            }
-        }
-        if is_ascii_letter(b) || b >= 128 {
-            while i < n {
-                let cb = text.byte(i)
-                if is_ascii_letter(cb) || cb >= 128 {
-                    i += 1
-                } else {
-                    break
-                }
-            }
-        } else if is_ascii_digit(b) {
-            while i < n && is_ascii_digit(text.byte(i)) {
-                i += 1
-            }
-        } else if is_ascii_ws(b) {
-            while i < n && is_ascii_ws(text.byte(i)) {
-                i += 1
-            }
-        } else {
-            i += 1
-        }
-        chunks.push(text[start..i].clone())
+    let start: u64 = 0
+    for i in 0..count {
+        let end = start + lengths[i]
+        chunks.push(text[start..end].clone())
+        start = end
     }
+    assert start == text.len()
     chunks
 }
 
@@ -237,7 +190,7 @@ fn bpe_merge_pieces(tok: Tokenizer, start_pieces: Vec<str>) -> Vec<str> {
         let next: Vec<str> = Vec.with_capacity<str>(pieces.len() - 1)
         let i: u64 = 0
         while i < pieces.len() {
-            if i == best_i {
+            if i + 1 < pieces.len() && pieces[i] == pieces[best_i] && pieces[i + 1] == pieces[best_i + 1] {
                 let merged = pieces[i].clone()
                 merged.push(pieces[i + 1])
                 next.push(move merged)
@@ -304,6 +257,13 @@ fn encode_ordinary_bytes(tok: Tokenizer, chunk: str, mut out: Vec<u64>) {
         for i in 0..chunk.len() {
             let b = chunk.byte(i).to_u64()
             pieces.push(tok.byte_to_sym[b].clone())
+        }
+        if tok.inkling_pre {
+            let whole = std.text.join(pieces, "")
+            if tok.token_to_id.lookup(whole) is .Some(id) {
+                out.push(id)
+                return
+            }
         }
         let merged = bpe_merge_pieces(tok, pieces)
         for i in 0..merged.len() {
@@ -385,7 +345,7 @@ fn encode_ordinary_bytes(tok: Tokenizer, chunk: str, mut out: Vec<u64>) {
     }
 }
 
-pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> needs { TokenizerHost } {
     let out: Vec<u64> = []
     if tok.add_bos && tok.bos_id < tok.tokens.len() {
         out.push(tok.bos_id)
@@ -407,7 +367,7 @@ pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
         let matched_sp: str = ""
         let matched = for s in 0..tok.special_tokens.len() {
             let sp = tok.special_tokens[s]
-            if pos + sp.len() <= text.len() && text[pos..(pos + sp.len())] == sp {
+            if text[pos..text.len()].starts_with(sp) {
                 matched_sp = sp.clone()
                 break true
             }
@@ -418,7 +378,7 @@ pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
             if ord_start < pos {
                 let ord = text[ord_start..pos]
                 if tok.is_byte_bpe {
-                    let chunks = pre_tokenize_chunk(ord)
+                    let chunks = pre_tokenize_chunk(ord, tok.inkling_pre)
                     for c in 0..chunks.len() {
                         encode_ordinary_bytes(tok, chunks[c], mut out)
                     }
@@ -440,7 +400,7 @@ pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
     if ord_start < text.len() {
         let ord = text[ord_start..text.len()]
         if tok.is_byte_bpe {
-            let chunks = pre_tokenize_chunk(ord)
+            let chunks = pre_tokenize_chunk(ord, tok.inkling_pre)
             for c in 0..chunks.len() {
                 encode_ordinary_bytes(tok, chunks[c], mut out)
             }
@@ -488,31 +448,25 @@ fn decode_bytes_utf8_lossy(raw: [u8]) -> str {
             let n = raw.len()
             while i < n {
                 let b0 = raw[i]
-                if b0 < 0x80 {
-                    clean.push(b0)
-                    i += 1
-                } else if (b0 & 0xE0) == 0xC0 && i + 1 < n && (raw[i + 1] & 0xC0) == 0x80 {
-                    clean.push(b0)
-                    clean.push(raw[i + 1])
-                    i += 2
-                } else if (b0 & 0xF0) == 0xE0 && i + 2 < n && (raw[i + 1] & 0xC0) == 0x80 && (raw[i + 2] & 0xC0) == 0x80 {
-                    clean.push(b0)
-                    clean.push(raw[i + 1])
-                    clean.push(raw[i + 2])
-                    i += 3
-                } else if (b0 & 0xF8) == 0xF0 && i + 3 < n && (raw[i + 1] & 0xC0) == 0x80 && (raw[i + 2] & 0xC0) == 0x80 && (raw[i + 3] & 0xC0) == 0x80 {
-                    clean.push(b0)
-                    clean.push(raw[i + 1])
-                    clean.push(raw[i + 2])
-                    clean.push(raw[i + 3])
-                    i += 4
-                } else {
-                    // U+FFFD replacement character
-                    clean.push(0xEF)
-                    clean.push(0xBF)
-                    clean.push(0xBD)
-                    i += 1
+                let width: u64 = if b0 < 0x80 { 1 }
+                    else if b0 >= 0xC2 && b0 <= 0xDF { 2 }
+                    else if b0 >= 0xE0 && b0 <= 0xEF { 3 }
+                    else if b0 >= 0xF0 && b0 <= 0xF4 { 4 }
+                    else { 0 }
+                let consumed: u64 = 1
+                while consumed < width && i + consumed < n {
+                    let b = raw[i + consumed]
+                    if (b & 0xC0) != 0x80 { break }
+                    if consumed == 1 && ((b0 == 0xE0 && b < 0xA0) || (b0 == 0xED && b >= 0xA0)
+                        || (b0 == 0xF0 && b < 0x90) || (b0 == 0xF4 && b >= 0x90)) { break }
+                    consumed += 1
                 }
+                if consumed == width {
+                    for j in 0..consumed { clean.push(raw[i + j]) }
+                } else {
+                    push_utf8_char(mut clean, 0xFFFD)
+                }
+                i += consumed
             }
             std.text.from_utf8(clean) catch {
                 std.Malformed { .. } => "?",
