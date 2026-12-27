@@ -15,6 +15,7 @@ pub struct QuantMatrix {
     pub byte_len: u64
     pub data: Vec<u8>
     pub mtl_handle: u64
+    pub scale: f32
 }
 
 /// Per-controller low-rank gating matrices for looped-core cross-pass message passing.
@@ -66,6 +67,9 @@ pub struct LayerWeights {
     pub ffn_gate_inp: Vec<f32>
     pub has_exp_bias: bool
     pub ffn_exp_probs_b: Vec<f32>
+    // Optional NVFP4 per-expert tensor scales (shape [n_experts] when present)
+    pub gu_scales: Vec<f32>
+    pub dn_scales: Vec<f32>
     // Loop controller weights (populated for physical layers in core)
     pub loop_w: LoopLayerWeights
 }
@@ -75,7 +79,9 @@ pub struct InklingModel {
     pub path: str
     pub cfg: InklingConfig
     pub tokenizer: Tokenizer
-    pub tok_embd: QuantMatrix
+    pub tok_embd_abs_off: u64
+    pub tok_embd_ty: GgmlType
+    pub tok_embd_row_bytes: u64
     pub tok_norm: Vec<f32>
     pub output: QuantMatrix
     pub output_norm: Vec<f32>
@@ -87,6 +93,16 @@ pub struct InklingModel {
     pub backend: BackendKind
 }
 
+
+fn dispatch_qmat(backend: BackendKind, m: QuantMatrix, x: [f32], mut out: [f32]) needs { MetalHost } {
+    dispatch_matvec_h(backend, m.ty, m.mtl_handle, m.data, 0, m.n_rows, m.n_cols, x, mut out)
+    if m.scale != 1.0 {
+        let sc = m.scale
+        for i in 0..m.n_rows {
+            out[i] = out[i] * sc
+        }
+    }
+}
 
 /// Dispatch matvec to Metal persistent buffer (zero re-upload) with CPU fallback.
 fn dispatch_matvec_h(backend: BackendKind, ty: GgmlType, mtl_handle: u64, data: [u8], off: u64, n_rows: u64, n_cols: u64, x: [f32], mut out: [f32]) needs { MetalHost } {
@@ -140,7 +156,17 @@ fn load_qmat(fd: std.os.Fd, idx: GgufIndex, name: str, exp_rows: u64, exp_cols: 
         // Single-copy unified memory: free redundant host buffer once resident on GPU
         data = []
     }
-    QuantMatrix { ty: ti.ty, n_rows: exp_rows, n_cols: exp_cols, byte_len: blen, data: move data, mtl_handle: h }
+    let scale: f32 = 1.0
+    if name.ends_with(".weight") {
+        let sname = "${name[0..(name.len() - 7)]}.scale"
+        if idx.tensors.contains(sname) {
+            let sv = load_f32_vec(fd, idx, sname, [1])?
+            if sv.len() > 0 {
+                scale = sv[0]
+            }
+        }
+    }
+    QuantMatrix { ty: ti.ty, n_rows: exp_rows, n_cols: exp_cols, byte_len: blen, data: move data, mtl_handle: h, scale: scale }
 }
 
 fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, axes: [u64]) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
@@ -191,7 +217,7 @@ fn matrix_resident_bytes(m: QuantMatrix) -> u64 {
 }
 
 fn empty_qmat() -> QuantMatrix {
-    QuantMatrix { ty: GgmlType.F32, n_rows: 0, n_cols: 0, byte_len: 0, data: [], mtl_handle: 0 }
+    QuantMatrix { ty: GgmlType.F32, n_rows: 0, n_cols: 0, byte_len: 0, data: [], mtl_handle: 0, scale: 1.0 }
 }
 
 fn empty_loop_weights() -> LoopLayerWeights {
@@ -200,8 +226,6 @@ fn empty_loop_weights() -> LoopLayerWeights {
 
 /// Release all persistent Metal buffers held by pinned weights of `model`.
 pub fn InklingModel.release_metal(mut model: InklingModel) needs { MetalHost } {
-    metal_release_buffer(model.tok_embd.mtl_handle)
-    model.tok_embd.mtl_handle = 0
     metal_release_buffer(model.output.mtl_handle)
     model.output.mtl_handle = 0
     for l in mut model.layers {
@@ -252,13 +276,25 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
     errdefer {
         for h in 0..handles.len() { metal_release_buffer(handles[h]) }
     }
-    let tok_embd = load_qmat(fd, idx, "token_embd.weight", cfg.vocab_size_padded, d, false, mut handles)?
+    // Stream token_embd.weight row-by-row from disk (~2.4 KB/token) instead of pinning ~492 MB in RAM!
+    let .Some(te_ti) = idx.tensors.get_view("token_embd.weight") else {
+        fail GgufError { msg: "missing required tensor: token_embd.weight" }
+    }
+    check_tensor_supported(te_ti)?
+    check_dims_2d(te_ti, d, cfg.vocab_size_padded)?
+    let tok_embd_rb = ggml_row_bytes(te_ti.ty, d)
+    if te_ti.byte_len != cfg.vocab_size_padded * tok_embd_rb {
+        fail GgufError { msg: "tensor 'token_embd.weight' byte size mismatch" }
+    }
+    let tok_embd_off = te_ti.abs_offset
+    let tok_embd_ty = te_ti.ty
+
     let tok_norm = load_f32_vec(fd, idx, "token_embd_norm.weight", [d])?
     let output = load_qmat(fd, idx, "output.weight", cfg.vocab_size_padded, d, use_metal, mut handles)?
     let output_norm = load_f32_vec(fd, idx, "output_norm.weight", [d])?
     let output_res_query = load_f32_vec(fd, idx, "output_res_query.weight", [d])?
 
-    let pinned: u64 = matrix_resident_bytes(tok_embd) + tok_norm.len() * 4 + matrix_resident_bytes(output) + output_norm.len() * 4 + output_res_query.len() * 4
+    let pinned: u64 = tok_norm.len() * 4 + matrix_resident_bytes(output) + output_norm.len() * 4 + output_res_query.len() * 4
     let streamed_total: u64 = 0
 
     let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(cfg.n_phys)
@@ -308,8 +344,16 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
         let has_arq = i > 0
         let attn_res_query: Vec<f32> = []
         if has_arq {
-            let arq_q: u64 = if is_swa { 1 } else { 3 }
-            attn_res_query = load_f32_vec(fd, idx, "blk.$i.attn_res_query.weight", [d, arq_q])?
+            if is_swa {
+                let arq_name = "blk.$i.attn_res_query.weight"
+                if idx.tensors.get_view(arq_name) is .Some(ati) && ati.dims.len() == 1 {
+                    attn_res_query = load_f32_vec(fd, idx, arq_name, [d])?
+                } else {
+                    attn_res_query = load_f32_vec(fd, idx, arq_name, [d, 1])?
+                }
+            } else {
+                attn_res_query = load_f32_vec(fd, idx, "blk.$i.attn_res_query.weight", [d, 3])?
+            }
             pinned += attn_res_query.len() * 4
         }
         let ffn_res_query = load_f32_vec(fd, idx, "blk.$i.ffn_res_query.weight", [d])?
@@ -317,11 +361,29 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
         let ffn_gate_inp = load_f32_vec(fd, idx, "blk.$i.ffn_gate_inp.weight", [d, n_exp])?
         pinned += (ffn_res_query.len() + ffn_norm.len() + ffn_gate_inp.len()) * 4
 
-        let has_bias = idx.tensors.contains("blk.$i.ffn_exp_probs_b.bias")
+        let bias_name_real = "blk.$i.exp_probs_b.bias"
+        let bias_name_alt = "blk.$i.ffn_exp_probs_b.bias"
+        let has_bias = idx.tensors.contains(bias_name_real) || idx.tensors.contains(bias_name_alt)
         let ffn_exp_probs_b: Vec<f32> = []
-        if has_bias {
-            ffn_exp_probs_b = load_f32_vec(fd, idx, "blk.$i.ffn_exp_probs_b.bias", [n_exp])?
+        if idx.tensors.contains(bias_name_real) {
+            ffn_exp_probs_b = load_f32_vec(fd, idx, bias_name_real, [n_exp])?
             pinned += ffn_exp_probs_b.len() * 4
+        } else if idx.tensors.contains(bias_name_alt) {
+            ffn_exp_probs_b = load_f32_vec(fd, idx, bias_name_alt, [n_exp])?
+            pinned += ffn_exp_probs_b.len() * 4
+        }
+
+        let gu_scales: Vec<f32> = []
+        let gu_sc_name = "blk.$i.ffn_gate_up_exps.scale"
+        if idx.tensors.contains(gu_sc_name) {
+            gu_scales = load_f32_vec(fd, idx, gu_sc_name, [n_exp])?
+            pinned += gu_scales.len() * 4
+        }
+        let dn_scales: Vec<f32> = []
+        let dn_sc_name = "blk.$i.ffn_down_exps.scale"
+        if idx.tensors.contains(dn_sc_name) {
+            dn_scales = load_f32_vec(fd, idx, dn_sc_name, [n_exp])?
+            pinned += dn_scales.len() * 4
         }
 
         let loop_w = empty_loop_weights()
@@ -399,6 +461,8 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
             ffn_gate_inp: move ffn_gate_inp,
             has_exp_bias: has_bias,
             ffn_exp_probs_b: move ffn_exp_probs_b,
+            gu_scales: move gu_scales,
+            dn_scales: move dn_scales,
             loop_w: move loop_w,
         })
     }
@@ -407,7 +471,9 @@ pub fn load_inkling_model(path: str, backend: BackendKind) -> InklingModel needs
         path: path.clone(),
         cfg: move cfg,
         tokenizer: move tokenizer,
-        tok_embd: move tok_embd,
+        tok_embd_abs_off: tok_embd_off,
+        tok_embd_ty: tok_embd_ty,
+        tok_embd_row_bytes: tok_embd_rb,
         tok_norm: move tok_norm,
         output: move output,
         output_norm: move output_norm,

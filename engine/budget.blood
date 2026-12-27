@@ -43,7 +43,7 @@ pub fn scratch_budget_bytes(cfg: InklingConfig, ctx_len: u64) -> u64 {
         + cfg.vocab_size_padded
     // Context-dependent attention window & score buffers: kv_k_win + kv_v_win + attn_scores
     let ctx_f32: u64 = (ctx_len * cfg.head_dim) * 2 + ctx_len
-    let extra_bytes: u64 = cfg.n_experts + cfg.n_expert_used * 28
+    let extra_bytes: u64 = cfg.n_experts + cfg.n_expert_used * 36
     (fixed_f32 + ctx_f32) * 4 + extra_bytes
 }
 
@@ -207,13 +207,15 @@ fn compute_backend_budget_from_gguf(idx: GgufIndex, cfg: InklingConfig, ram_gb: 
     for i in 0..idx.tensor_order.len() {
         let name = idx.tensor_order[i]
         if idx.tensors.get_view(name) is .Some(ti) {
-            if name.ends_with("ffn_gate_up_exps.weight") || name.ends_with("ffn_down_exps.weight") {
+            if name == "token_embd.weight" {
+                // Streamed row-by-row on demand (~2.4 KB/token), not pinned in RAM
+            } else if name.ends_with("ffn_gate_up_exps.weight") || name.ends_with("ffn_down_exps.weight") {
                 streamed_total += resident_weight_bytes(ti.ty, ti.byte_len, metal)
-            } else if is_f32_loaded_tensor(name) {
+            } else if is_f32_loaded_tensor(name) || name.ends_with(".scale") {
                 // load_f32_vec converts F16/BF16 weights to F32 in RAM
                 pinned_bytes += ti.n_elems * 4
             } else {
-                pinned_bytes += resident_weight_bytes(ti.ty, ti.byte_len, metal && name != "token_embd.weight")
+                pinned_bytes += resident_weight_bytes(ti.ty, ti.byte_len, metal)
             }
         }
     }

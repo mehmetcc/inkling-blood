@@ -14,7 +14,7 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  inkling download [--quant q4|iq4|nvfp4|q3] [--repo REPO] [--file FILE] [--out PATH] [--dry-run]")?
     print_line("  inkling inspect <model.gguf>")?
     print_line("  inkling budget [model.gguf] [--backend cpu|metal] [--ram-gb 16] [--ctx 32768] [--kv q4|q8|f16|f32]")?
-    print_line("  inkling run [model.gguf] [--quant q4|iq4|nvfp4|q3] [--no-download] [--prompt TEXT] [--max-tokens N] [--expert-cache-mb M] [--ctx N] [--kv q4|q8|f16|f32] [--backend auto|cpu|metal] [--temp F] [--seed N]")?
+    print_line("  inkling run [model.gguf] [--quant q4|iq4|nvfp4|q3] [--no-download] [--prompt TEXT] [--chat] [--system TEXT] [--no-stream] [--max-tokens N] [--expert-cache-mb M] [--ctx N] [--kv q4|q8|f16|f32] [--backend auto|cpu|metal] [--temp F] [--seed N]")?
     print_line("  inkling selftest [--backend auto|cpu|metal]")?
     print_line("  inkling bench [--backend auto|cpu|metal]")?
 }
@@ -108,11 +108,15 @@ pub fn main() -> u8 {
                     let quant: str = "q4"
                     let no_download = false
                     let prompt: str = "hello"
+                    let chat = false
+                    let system_prompt: str = ""
+                    let stream = true
+                    let profile = false
                     let max_tokens: u64 = 32
                     let ctx_len: u64 = 4096
                     let cache_mb: u64 = 0
                     let kv_mode = KvQuantMode.Q8_0
-                    let backend = BackendKind.Cpu
+                    let backend = BackendKind.Metal
                     let temp: f32 = 0.0
                     let seed: u64 = 42
                     let i: u64 = 1
@@ -125,6 +129,19 @@ pub fn main() -> u8 {
                         if a == "--prompt" && i + 1 < args.len() {
                             prompt = args[i + 1].clone()
                             i += 2
+                        } else if a == "--chat" {
+                            chat = true
+                            i += 1
+                        } else if a == "--system" && i + 1 < args.len() {
+                            system_prompt = args[i + 1].clone()
+                            chat = true
+                            i += 2
+                        } else if a == "--no-stream" {
+                            stream = false
+                            i += 1
+                        } else if a == "--profile" {
+                            profile = true
+                            i += 1
                         } else if a == "--quant" && i + 1 < args.len() {
                             quant = args[i + 1].clone()
                             i += 2
@@ -161,8 +178,13 @@ pub fn main() -> u8 {
                         print_line("Model not found at $eff_path — downloading automatically...")?
                         download_model_if_missing(eff_path, default_model_repo(quant), default_model_file(quant), false)?
                     }
+                    let eff_backend = match backend {
+                        BackendKind.Metal => if metal_available() { BackendKind.Metal } else { BackendKind.Cpu },
+                        BackendKind.Cpu => BackendKind.Cpu,
+                    }
                     let scfg = SamplerConfig { temperature: temp, top_k: 40, top_p: 0.9, seed: seed }
-                    let _ = run_inference(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, backend, scfg)?
+                    let ropts = RunOptions { stream: stream, chat: chat, system_prompt: system_prompt, profile: profile }
+                    let _ = run_inference_with_opts(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, eff_backend, scfg, ropts)?
                     0
                 } else if cmd == "bench" {
                     let backend = BackendKind.Cpu

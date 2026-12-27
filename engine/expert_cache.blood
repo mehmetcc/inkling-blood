@@ -25,8 +25,11 @@ pub struct ExpertSlab {
     pub down_bytes: Vec<u8>
     pub gate_up_mtl: u64
     pub down_mtl: u64
+    pub gate_up_len: u64
+    pub down_len: u64
     pub byte_len: u64
     pub last_used: u64
+    pub use_count: u64
 }
 
 /// Snapshot of cache hit/miss/eviction telemetry.
@@ -42,10 +45,9 @@ pub struct ExpertCacheStats {
 }
 
 /// NVMe/SSD-backed MoE expert LRU cache with strict byte budget and loop-core priority.
-/// Keeps attention/norms/routers/conv weights pinned in RAM while streaming only the
-/// active top-k experts per layer from the GGUF file descriptor using `read_exact_at`.
-/// When `use_metal` is enabled, each resident slab registers persistent `MTLBuffer`
-/// handles on miss and releases them immediately on eviction.
+/// On Apple Silicon Metal with `nocache_fd >= 0`, recycles evicted `MTLBuffer` slabs
+/// in place and uses parallel zero-copy `F_NOCACHE` `pread` directly into unified GPU
+/// memory — zero heap allocation, zero `memcpy`, zero OS page-cache bloat!
 pub struct ExpertCache {
     pub layers: Vec<LayerExpertDesc>
     pub slabs: Vec<ExpertSlab>
@@ -54,6 +56,7 @@ pub struct ExpertCache {
     pub min_slab_bytes: u64
     pub resident_bytes: u64
     pub use_metal: bool
+    pub nocache_fd: i32
     pub clock: u64
     pub hits: u64
     pub misses: u64
@@ -92,6 +95,7 @@ pub fn expert_cache_new_with_metal(
         min_slab_bytes: min_slab,
         resident_bytes: 0,
         use_metal: use_metal,
+        nocache_fd: -1,
         clock: 0,
         hits: 0,
         misses: 0,
@@ -100,13 +104,29 @@ pub fn expert_cache_new_with_metal(
     }
 }
 
-/// Release all persistent Metal buffers held by resident expert slabs.
+/// Attach a `F_NOCACHE` read-only file descriptor to enable zero-copy parallel pread
+/// directly into unified-memory Metal buffers. Closed automatically by `release_metal()`.
+pub fn ExpertCache.attach_nocache_file(mut cache: ExpertCache, path: str) needs { MetalHost } {
+    if cache.nocache_fd >= 0 {
+        metal_close_fd(cache.nocache_fd)
+        cache.nocache_fd = -1
+    }
+    if cache.use_metal {
+        cache.nocache_fd = metal_open_nocache(path)
+    }
+}
+
+/// Release all persistent Metal buffers held by resident expert slabs and close nocache fd.
 pub fn ExpertCache.release_metal(mut cache: ExpertCache) needs { MetalHost } {
     for s in mut cache.slabs {
         metal_release_buffer(s.gate_up_mtl)
         metal_release_buffer(s.down_mtl)
         s.gate_up_mtl = 0
         s.down_mtl = 0
+    }
+    if cache.nocache_fd >= 0 {
+        metal_close_fd(cache.nocache_fd)
+        cache.nocache_fd = -1
     }
 }
 
@@ -139,15 +159,16 @@ fn pick_victim(slabs: [ExpertSlab], protect_key: u64, protect_since_tick: u64) -
         if s.key == protect_key || s.last_used >= protect_since_tick {
             continue
         }
-        if !s.is_loop_core && (!found_non_core || s.last_used < best_non_core_age) {
+        let eff_age = s.last_used + (if s.use_count < 32 { s.use_count } else { 32 }) * 24
+        if !s.is_loop_core && (!found_non_core || eff_age < best_non_core_age) {
             found_non_core = true
             victim_non_core = i
-            best_non_core_age = s.last_used
+            best_non_core_age = eff_age
         }
-        if !found_any || s.last_used < best_any_age {
+        if !found_any || eff_age < best_any_age {
             found_any = true
             victim_any = i
-            best_any_age = s.last_used
+            best_any_age = eff_age
         }
     }
 
@@ -170,17 +191,34 @@ fn empty_slab() -> ExpertSlab {
         down_bytes: [],
         gate_up_mtl: 0,
         down_mtl: 0,
+        gate_up_len: 0,
+        down_len: 0,
         byte_len: 0,
         last_used: 0,
+        use_count: 0,
     }
 }
 
-fn evict_index(mut cache: ExpertCache, idx: u64) needs { MetalHost } {
+/// Evict slab `idx`, optionally returning its `(gate_up_mtl, down_mtl)` handles if their
+/// byte sizes match `(want_gu_len, want_dn_len)` so the caller can recycle them in place!
+fn evict_index_recycle(mut cache: ExpertCache, idx: u64, want_gu_len: u64, want_dn_len: u64) -> (u64, u64) needs { MetalHost } {
     let last_idx = cache.slabs.len() - 1
     let removed_key = cache.slabs[idx].key
     let removed_bytes = cache.slabs[idx].byte_len
-    metal_release_buffer(cache.slabs[idx].gate_up_mtl)
-    metal_release_buffer(cache.slabs[idx].down_mtl)
+    let gu_h = cache.slabs[idx].gate_up_mtl
+    let dn_h = cache.slabs[idx].down_mtl
+    let rec_gu: u64 = 0
+    let rec_dn: u64 = 0
+    if want_gu_len > 0 && gu_h != 0 && cache.slabs[idx].gate_up_len == want_gu_len {
+        rec_gu = gu_h
+    } else {
+        metal_release_buffer(gu_h)
+    }
+    if want_dn_len > 0 && dn_h != 0 && cache.slabs[idx].down_len == want_dn_len {
+        rec_dn = dn_h
+    } else {
+        metal_release_buffer(dn_h)
+    }
     let _ = cache.key_to_idx.remove(removed_key)
 
     if idx != last_idx {
@@ -198,17 +236,15 @@ fn evict_index(mut cache: ExpertCache, idx: u64) needs { MetalHost } {
         cache.resident_bytes = 0
     }
     cache.evictions += 1
+    (rec_gu, rec_dn)
 }
 
 /// Ensure `(layer_idx, expert_id)` is resident in RAM, loading exact byte slices
 /// from disk on cache miss and evicting cold experts to stay strictly within `max_bytes`.
-/// Fails with `GgufError` if a single slab exceeds `max_bytes`.
 pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_idx: u64, expert_id: u64) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     cache.ensure_expert_protected(fd, layer_idx, expert_id, std.u64.MAX)?
 }
 
-/// Like `ensure_expert`, but refuses to evict any slab whose `last_used >= protect_since_tick`
-/// so all `top_k` experts for a fused GPU MoE layer stay resident simultaneously.
 fn ExpertCache.ensure_expert_protected(mut cache: ExpertCache, fd: std.os.Fd, layer_idx: u64, expert_id: u64, protect_since_tick: u64) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     cache.clock += 1
     let tick = cache.clock
@@ -216,6 +252,7 @@ fn ExpertCache.ensure_expert_protected(mut cache: ExpertCache, fd: std.os.Fd, la
 
     if cache.key_to_idx.lookup(k) is .Some(existing_idx) {
         cache.slabs[existing_idx].last_used = tick
+        cache.slabs[existing_idx].use_count += 1
         cache.hits += 1
         return existing_idx
     }
@@ -228,28 +265,69 @@ fn ExpertCache.ensure_expert_protected(mut cache: ExpertCache, fd: std.os.Fd, la
 
     let gu_off = desc.gate_up_abs_off + expert_id * desc.gate_up_stride_bytes
     let dn_off = desc.down_abs_off + expert_id * desc.down_stride_bytes
+    let gu_len = desc.gate_up_stride_bytes
+    let dn_len = desc.down_stride_bytes
+    let can_direct = cache.use_metal && cache.nocache_fd >= 0 && metal_ty_code(desc.gate_up_ty).is_some() && metal_ty_code(desc.down_ty).is_some()
 
+    let rec_gu: u64 = 0
+    let rec_dn: u64 = 0
     while cache.resident_bytes + need_bytes > cache.max_bytes && cache.slabs.len() > 0 {
         if pick_victim(cache.slabs, k, protect_since_tick) is .Some(vidx) {
-            evict_index(mut cache, vidx)
+            let want_gu: u64 = if can_direct && rec_gu == 0 { gu_len } else { 0 }
+            let want_dn: u64 = if can_direct && rec_dn == 0 { dn_len } else { 0 }
+            let (rg, rd) = evict_index_recycle(mut cache, vidx, want_gu, want_dn)
+            if rg != 0 { rec_gu = rg }
+            if rd != 0 { rec_dn = rd }
         } else {
             break
         }
     }
 
-    let gu_raw = std.sys.Fs.read_exact_at(fd, gu_off, desc.gate_up_stride_bytes)?
-    let dn_raw = std.sys.Fs.read_exact_at(fd, dn_off, desc.down_stride_bytes)?
-    let gu_len = gu_raw.len()
-    let dn_len = dn_raw.len()
+    if can_direct {
+        let gu_mtl = if rec_gu != 0 { rec_gu } else { metal_alloc_buffer(gu_len) }
+        let dn_mtl = if rec_dn != 0 { rec_dn } else { metal_alloc_buffer(dn_len) }
+        if gu_mtl != 0 && dn_mtl != 0 {
+            let hs: [u64; 2] = [gu_mtl, dn_mtl]
+            let os: [u64; 2] = [gu_off, dn_off]
+            let ls: [u64; 2] = [gu_len, dn_len]
+            if metal_pread_batch(cache.nocache_fd, hs, os, ls) {
+                let resident = gu_len + dn_len
+                cache.misses += 1
+                cache.bytes_read += resident
+                cache.resident_bytes += resident
+                let new_idx = cache.slabs.len()
+                cache.slabs.push(ExpertSlab {
+                    key: k,
+                    layer_idx: layer_idx,
+                    expert_id: expert_id,
+                    is_loop_core: desc.is_loop_core,
+                    gate_up_bytes: [],
+                    down_bytes: [],
+                    gate_up_mtl: gu_mtl,
+                    down_mtl: dn_mtl,
+                    gate_up_len: gu_len,
+                    down_len: dn_len,
+                    byte_len: resident,
+                    last_used: tick,
+                    use_count: 1,
+                })
+                cache.key_to_idx.insert(k, new_idx)
+                return new_idx
+            }
+        }
+        metal_release_buffer(gu_mtl)
+        metal_release_buffer(dn_mtl)
+    } else {
+        metal_release_buffer(rec_gu)
+        metal_release_buffer(rec_dn)
+    }
+
+    let gu_raw = std.sys.Fs.read_exact_at(fd, gu_off, gu_len)?
+    let dn_raw = std.sys.Fs.read_exact_at(fd, dn_off, dn_len)?
     let gu_mtl = if cache.use_metal { metal_register_matrix(desc.gate_up_ty, gu_raw, desc.gate_up_cols) } else { 0 }
     let dn_mtl = if cache.use_metal { metal_register_matrix(desc.down_ty, dn_raw, desc.down_cols) } else { 0 }
-    // Single-copy unified memory: drop host Vec<u8> once resident in MTLBuffer
-    if gu_mtl != 0 {
-        gu_raw = []
-    }
-    if dn_mtl != 0 {
-        dn_raw = []
-    }
+    if gu_mtl != 0 { gu_raw = [] }
+    if dn_mtl != 0 { dn_raw = [] }
 
     let resident = gu_len + dn_len
     cache.misses += 1
@@ -266,11 +344,167 @@ fn ExpertCache.ensure_expert_protected(mut cache: ExpertCache, fd: std.os.Fd, la
         down_bytes: move dn_raw,
         gate_up_mtl: gu_mtl,
         down_mtl: dn_mtl,
+        gate_up_len: gu_len,
+        down_len: dn_len,
         byte_len: resident,
         last_used: tick,
+        use_count: 1,
     })
     cache.key_to_idx.insert(k, new_idx)
     new_idx
+}
+
+/// Zero-copy parallel batch loader for ALL `top_k` active experts of one layer!
+/// Hits are marked hot immediately; all misses are allocated/recycled and read
+/// concurrently across NVMe queues in ONE `metal_pread_batch` call.
+fn ExpertCache.ensure_experts_metal_batch(
+    mut cache: ExpertCache,
+    fd: std.os.Fd,
+    layer_idx: u64,
+    expert_ids: [u64],
+    mut out_gu: [u64],
+    mut out_dn: [u64],
+) -> bool needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let top_k = expert_ids.len()
+    if top_k == 0 || top_k > 16 {
+        return false
+    }
+    let desc = cache.layers[layer_idx]
+    let gu_len = desc.gate_up_stride_bytes
+    let dn_len = desc.down_stride_bytes
+    let can_direct = cache.use_metal && cache.nocache_fd >= 0 && metal_ty_code(desc.gate_up_ty).is_some() && metal_ty_code(desc.down_ty).is_some()
+
+    let batch_tick = cache.clock + 1
+    if !can_direct {
+        let all_ok = true
+        for k in 0..top_k {
+            let sidx = cache.ensure_expert_protected(fd, layer_idx, expert_ids[k], batch_tick)?
+            let gh = cache.slabs[sidx].gate_up_mtl
+            let dh = cache.slabs[sidx].down_mtl
+            out_gu[k] = gh
+            out_dn[k] = dh
+            if gh == 0 || dh == 0 {
+                all_ok = false
+            }
+        }
+        return all_ok
+    }
+
+    // Pass 1: resolve hits first so all already-resident experts in this layer are protected!
+    let miss_slots: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n_miss: u64 = 0
+    for k in 0..top_k {
+        cache.clock += 1
+        let tick = cache.clock
+        let key = expert_key(layer_idx, expert_ids[k])
+        if cache.key_to_idx.lookup(key) is .Some(existing_idx) {
+            cache.slabs[existing_idx].last_used = tick
+            cache.slabs[existing_idx].use_count += 1
+            cache.hits += 1
+            out_gu[k] = cache.slabs[existing_idx].gate_up_mtl
+            out_dn[k] = cache.slabs[existing_idx].down_mtl
+        } else {
+            miss_slots[n_miss] = k
+            n_miss += 1
+        }
+    }
+    if n_miss == 0 {
+        return true
+    }
+
+    // Pass 2: evict/recycle or allocate MTLBuffers for all missing experts in this layer
+    let need_bytes = gu_len + dn_len
+    if need_bytes > cache.max_bytes {
+        fail GgufError { msg: "expert cache budget (${cache.max_bytes} bytes) is smaller than one expert slab ($need_bytes bytes)" }
+    }
+    let io_h: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let io_o: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let io_l: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let miss_gu: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let miss_dn: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n_io: u64 = 0
+    let pending_bytes: u64 = 0
+    for m in 0..n_miss {
+        let slot = miss_slots[m]
+        let eid = expert_ids[slot]
+        let key = expert_key(layer_idx, eid)
+        let rec_gu: u64 = 0
+        let rec_dn: u64 = 0
+        while cache.resident_bytes + pending_bytes + need_bytes > cache.max_bytes && cache.slabs.len() > 0 {
+            if pick_victim(cache.slabs, key, batch_tick) is .Some(vidx) {
+                let want_gu: u64 = if rec_gu == 0 { gu_len } else { 0 }
+                let want_dn: u64 = if rec_dn == 0 { dn_len } else { 0 }
+                let (rg, rd) = evict_index_recycle(mut cache, vidx, want_gu, want_dn)
+                if rg != 0 { rec_gu = rg }
+                if rd != 0 { rec_dn = rd }
+            } else {
+                break
+            }
+        }
+        let gu_h = if rec_gu != 0 { rec_gu } else { metal_alloc_buffer(gu_len) }
+        let dn_h = if rec_dn != 0 { rec_dn } else { metal_alloc_buffer(dn_len) }
+        if gu_h == 0 || dn_h == 0 {
+            metal_release_buffer(gu_h)
+            metal_release_buffer(dn_h)
+            for p in 0..m {
+                metal_release_buffer(miss_gu[p])
+                metal_release_buffer(miss_dn[p])
+            }
+            fail GgufError { msg: "failed to allocate unified-memory Metal buffer for expert slab ($need_bytes bytes)" }
+        }
+        pending_bytes += need_bytes
+        miss_gu[m] = gu_h
+        miss_dn[m] = dn_h
+        io_h[n_io] = gu_h
+        io_o[n_io] = desc.gate_up_abs_off + eid * gu_len
+        io_l[n_io] = gu_len
+        n_io += 1
+        io_h[n_io] = dn_h
+        io_o[n_io] = desc.down_abs_off + eid * dn_len
+        io_l[n_io] = dn_len
+        n_io += 1
+    }
+
+    // Pass 3: ONE parallel NVMe pread directly into all missing experts' MTLBuffers!
+    if !metal_pread_batch(cache.nocache_fd, io_h[0..n_io], io_o[0..n_io], io_l[0..n_io]) {
+        for m in 0..n_miss {
+            metal_release_buffer(miss_gu[m])
+            metal_release_buffer(miss_dn[m])
+        }
+        fail GgufError { msg: "parallel F_NOCACHE pread failed for layer $layer_idx experts" }
+    }
+
+    // Pass 4: register all loaded slabs in cache & fill output handle arrays
+    for m in 0..n_miss {
+        let slot = miss_slots[m]
+        let eid = expert_ids[slot]
+        let key = expert_key(layer_idx, eid)
+        cache.clock += 1
+        let tick = cache.clock
+        cache.misses += 1
+        cache.bytes_read += need_bytes
+        cache.resident_bytes += need_bytes
+        let new_idx = cache.slabs.len()
+        cache.slabs.push(ExpertSlab {
+            key: key,
+            layer_idx: layer_idx,
+            expert_id: eid,
+            is_loop_core: desc.is_loop_core,
+            gate_up_bytes: [],
+            down_bytes: [],
+            gate_up_mtl: miss_gu[m],
+            down_mtl: miss_dn[m],
+            gate_up_len: gu_len,
+            down_len: dn_len,
+            byte_len: need_bytes,
+            last_used: tick,
+            use_count: 1,
+        })
+        cache.key_to_idx.insert(key, new_idx)
+        out_gu[slot] = miss_gu[m]
+        out_dn[slot] = miss_dn[m]
+    }
+    true
 }
 
 fn expert_resident_bytes(desc: LayerExpertDesc, metal: bool) -> u64 {

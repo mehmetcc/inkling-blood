@@ -291,16 +291,18 @@ pub fn loop_control(
     mut gate_scratch: [f32],
     mut out: [f32],
 ) {
-    // Joint RMSNorm over [cur; message] as in llama.cpp `ggml_rms_norm(concat(cur, message))`
-    let ss: f32 = 0.0
+    // Separate per-row RMSNorm [rms_norm(cur); rms_norm(message)] matching llama.cpp inkling2::graph::control
+    let ss_c: f32 = 0.0
+    let ss_m: f32 = 0.0
     for i in 0..n_embd {
-        ss = std.f32.fma(cur[i], cur[i], ss)
-        ss = std.f32.fma(message[i], message[i], ss)
+        ss_c = std.f32.fma(cur[i], cur[i], ss_c)
+        ss_m = std.f32.fma(message[i], message[i], ss_m)
     }
-    let inv = 1.0 / std.f32.sqrt(ss / (2 * n_embd).to_f32() + eps)
+    let inv_c = 1.0 / std.f32.sqrt(ss_c / n_embd.to_f32() + eps)
+    let inv_m = 1.0 / std.f32.sqrt(ss_m / n_embd.to_f32() + eps)
     for i in 0..n_embd {
-        cat_scratch[i] = cur[i] * inv
-        cat_scratch[n_embd + i] = message[i] * inv
+        cat_scratch[i] = cur[i] * inv_c
+        cat_scratch[n_embd + i] = message[i] * inv_m
     }
 
     // gate = ctrl_down @ cat_scratch   (shape: [rank, 2*n_embd])

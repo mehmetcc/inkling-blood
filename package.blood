@@ -6,20 +6,37 @@ Package {
         symbols: [
             "inkling_split_bpe",
             "inkling_metal_init",
+            "inkling_metal_recommended_max_bytes",
             "inkling_metal_live_count",
             "inkling_metal_live_bytes",
             "inkling_metal_register_buf",
+            "inkling_metal_alloc_buf",
             "inkling_metal_release_buf",
+            "inkling_metal_open_nocache",
+            "inkling_metal_close_fd",
+            "inkling_metal_pread_batch",
             "inkling_metal_gemv",
             "inkling_metal_gemv_buf",
+            "inkling_metal_gemm_buf",
             "inkling_metal_gemv_batch",
+            "inkling_metal_gemv_batch_mx",
             "inkling_metal_moe_layer",
+            "inkling_metal_moe_prefill_batch",
             "inkling_metal_concurrent_selfcheck",
+            "inkling_sys_phys_footprint",
+            "inkling_sys_total_ram",
+            "inkling_sys_available_ram",
+            "inkling_accel_sgemv",
+            "inkling_accel_rms_norm",
+            "inkling_accel_loop_control",
+            "inkling_accel_attn_res_mix",
+            "inkling_accel_rel_pos_attn",
+            "inkling_accel_short_conv",
         ]
         macos: Link {
-            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m"]
-            c_flags: ["-fobjc-arc", "-O3"]
-            frameworks: ["Metal", "Foundation"]
+            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m", "csrc/ops_accel.m"]
+            c_flags: ["-fobjc-arc", "-O3", "-DACCELERATE_NEW_LAPACK=1"]
+            frameworks: ["Metal", "Foundation", "Accelerate"]
         }
     }
 }

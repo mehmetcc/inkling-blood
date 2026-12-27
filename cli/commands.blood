@@ -59,6 +59,17 @@ fn cmd_inspect(path: str) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails {
     print_line("Vocab:        ${cfg.vocab_size_unpadded} unpadded / ${cfg.vocab_size_padded} padded")?
 }
 
+pub struct RunOptions {
+    pub stream: bool
+    pub chat: bool
+    pub system_prompt: str
+    pub profile: bool
+}
+
+fn default_run_options() -> RunOptions {
+    RunOptions { stream: false, chat: false, system_prompt: "", profile: false }
+}
+
 fn run_inference(
     path: str,
     prompt: str,
@@ -69,6 +80,20 @@ fn run_inference(
     backend: BackendKind,
     sampler_cfg: SamplerConfig,
 ) -> str needs { std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
+    run_inference_with_opts(path, prompt, max_tokens, ctx_len, expert_cache_mb, kv_mode, backend, sampler_cfg, default_run_options())?
+}
+
+fn run_inference_with_opts(
+    path: str,
+    prompt: str,
+    max_tokens: u64,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    kv_mode: KvQuantMode,
+    backend: BackendKind,
+    sampler_cfg: SamplerConfig,
+    opts: RunOptions,
+) -> str needs { std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
     let t0 = std.perf.now_ns()
     let model = load_inkling_model(path, backend)?
     defer { model.release_metal() }
@@ -77,16 +102,38 @@ fn run_inference(
         std.sys.Fs.close_quiet(move fd)
     }
 
+    let use_metal = backend == BackendKind.Metal
+    let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
+    let sc = scratch_new(model.cfg, ctx_len)
+
+    // System Health Guardian: when --expert-cache-mb is 0 (auto) on Metal, cap strictly
+    // under BOTH 78% of Apple Silicon's `recommendedMaxWorkingSetSize` AND live
+    // swap-free `sys_available_ram()` (keeping at least 2 GB floor for hot loop-core slabs)
+    // so macOS stays responsive without heavy swap thrashing!
+    let rec_max = if use_metal { metal_recommended_max_bytes() } else { 0 }
+    let live_avail = if use_metal { sys_available_ram() } else { 0 }
     let budget_bytes = if expert_cache_mb > 0 {
         expert_cache_mb * 1024 * 1024
+    } else if use_metal && rec_max > 0 {
+        let gpu_cap = (rec_max * 78) / 100
+        let floor_cap: u64 = 2048u64 * 1024 * 1024
+        let live_cap = if live_avail > floor_cap { live_avail } else { floor_cap }
+        let safe_ceiling = if live_cap < gpu_cap { live_cap } else { gpu_cap }
+        let scratch_est = scratch_budget_bytes(model.cfg, ctx_len)
+        let fixed_used = model.pinned_bytes + kv.kv_allocated_bytes() + kv.conv_allocated_bytes() + scratch_est
+        let avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
+        if avail < model.streamed_expert_total_bytes { avail } else { model.streamed_expert_total_bytes }
     } else {
         model.streamed_expert_total_bytes
     }
-    let use_metal = backend == BackendKind.Metal
+
     let ec = if use_metal {
         expert_cache_new_with_metal(model.expert_descs, budget_bytes, true)
     } else {
         expert_cache_new(model.expert_descs, budget_bytes)
+    }
+    if use_metal {
+        ec.attach_nocache_file(path)
     }
     if budget_bytes < ec.min_slab_bytes && model.expert_descs.len() > 0 {
         fail GgufError { msg: "expert cache budget ($budget_bytes bytes) is smaller than minimum expert slab (${ec.min_slab_bytes} bytes)" }
@@ -94,10 +141,13 @@ fn run_inference(
     defer {
         ec.release_metal()
     }
-    let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
-    let sc = scratch_new(model.cfg, ctx_len)
 
-    let prompt_ids = model.tokenizer.encode(prompt)
+    let eff_prompt = if opts.chat {
+        model.tokenizer.format_chat_prompt(opts.system_prompt, prompt)
+    } else {
+        prompt.clone()
+    }
+    let prompt_ids = model.tokenizer.encode(eff_prompt)
     if prompt_ids.len() == 0 {
         prompt_ids.push(0)
     }
@@ -106,17 +156,21 @@ fn run_inference(
     }
     let t_load = std.perf.now_ns()
 
-    // Prefill: only compute lm_head logits on the final prompt token
-    let pos: u64 = 0
-    for i in 0..prompt_ids.len() {
-        let is_last = (i + 1) == prompt_ids.len()
-        forward_token_opt(model, prompt_ids[i], pos, is_last, fd, mut ec, mut kv, mut sc)?
-        pos += 1
+    // Prefill: use grouped-expert batched Metal GEMM when prompt has >= 2 tokens on Metal!
+    let pos: u64 = prompt_ids.len()
+    if use_metal && prompt_ids.len() >= 2 {
+        forward_prefill_batch(model, prompt_ids, fd, mut ec, mut kv, mut sc)?
+    } else {
+        for i in 0..prompt_ids.len() {
+            let is_last = (i + 1) == prompt_ids.len()
+            forward_token_opt(model, prompt_ids[i], i, is_last, fd, mut ec, mut kv, mut sc)?
+        }
     }
     let t_prefill = std.perf.now_ns()
 
     let rng = sampler_cfg.seed
     let gen_ids: Vec<u64> = []
+    let pending_utf8: Vec<u8> = []
     let t_gen_start = t_prefill
     for _t in 0..max_tokens {
         if pos >= ctx_len {
@@ -124,27 +178,59 @@ fn run_inference(
         }
         let (next_id, next_rng) = sample_logits(sc.logits, model.cfg.vocab_size_unpadded, sampler_cfg, rng)
         rng = next_rng
-        if next_id == model.tokenizer.eos_id {
+        if model.tokenizer.is_stop_token(next_id) {
             break
         }
         gen_ids.push(next_id)
+        if opts.stream {
+            let chunk = model.tokenizer.stream_push(next_id, mut pending_utf8)
+            if chunk.len() > 0 {
+                std.sys.Stdio.write_out(chunk)?
+            }
+        }
         forward_token(model, next_id, pos, fd, mut ec, mut kv, mut sc)?
         pos += 1
+    }
+    if opts.stream {
+        let tail = stream_flush(mut pending_utf8)
+        if tail.len() > 0 {
+            std.sys.Stdio.write_out(tail)?
+        }
+        std.sys.Stdio.write_out("\n")?
     }
     let t_end = std.perf.now_ns()
     let load_ms = (t_load - t0) / 1000000
     let prefill_ms = (t_prefill - t_load) / 1000000
     let gen_ms = (t_end - t_gen_start) / 1000000
-    let tok_s = if gen_ms > 0 { (gen_ids.len().to_f64() * 1000.0) / gen_ms.to_f64() } else { 0.0 }
+    let tok_s_x10 = if gen_ms > 0 { (gen_ids.len() * 10000) / gen_ms } else { 0 }
+    let tok_w = tok_s_x10 / 10
+    let tok_f = tok_s_x10 % 10
+    let pp_s_x10 = if prefill_ms > 0 { (prompt_ids.len() * 10000) / prefill_ms } else { 0 }
+    let pp_w = pp_s_x10 / 10
+    let pp_f = pp_s_x10 % 10
     let st = ec.stats()
     let total_req = st.hits + st.misses
     let hit_pct = if total_req > 0 { (st.hits * 100) / total_req } else { 0 }
+    let phys = sys_phys_footprint()
+    let host_ram = sys_total_ram()
 
     let completion = model.tokenizer.decode(gen_ids)
-    print_line("Output: $completion")?
-    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_s.to_u64()} tok/s)")?
-    print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}")?
-    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)}")?
+    if !opts.stream {
+        print_line("Output: $completion")?
+    }
+    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms (${pp_w}.${pp_f} tok/s) gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_w}.${tok_f} tok/s)")?
+    print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}/${fmt_mb(st.max_bytes)}")?
+    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)} phys=${fmt_mb(phys)}/${fmt_gb(host_ram)} avail=${fmt_gb(live_avail)} rec_max=${fmt_gb(rec_max)}")?
+    if opts.profile && gen_ids.len() > 0 {
+        let n_g = gen_ids.len()
+        let p0 = (sc.prof_ns[0] / 1000000)
+        let p1 = (sc.prof_ns[1] / 1000000)
+        let p2 = (sc.prof_ns[2] / 1000000)
+        let p3 = (sc.prof_ns[3] / 1000000)
+        let p4 = (sc.prof_ns[4] / 1000000)
+        let p5 = (sc.prof_ns[5] / 1000000)
+        print_line("Profile (total ms / per-tok ms): ctrl_norm=${p0}/${p0 / n_g} attn_proj=${p1}/${p1 / n_g} attn_core=${p2}/${p2 / n_g} moe_io=${p3}/${p3 / n_g} moe_gpu=${p4}/${p4 / n_g} lm_head=${p5}/${p5 / n_g}")?
+    }
     completion
 }
 
@@ -274,11 +360,16 @@ fn bench_moe_layer(name: str, ty: GgmlType, top_k: u64, d: u64, n_ff: u64, iters
         }
     }
 
+    let gu_scales = zeros_f32(top_k)
+    for k in 0..top_k {
+        gu_scales[k] = 1.0
+    }
+
     // Warmup
-    let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, weights, x, mut out, n_ff, d, 4.0, 25.0)
+    let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, gu_scales, weights, x, mut out, n_ff, d, 4.0, 25.0)
     let t0 = std.perf.now_ns()
     for _it in 0..iters {
-        let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, weights, x, mut out, n_ff, d, 4.0, 25.0)
+        let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, gu_scales, weights, x, mut out, n_ff, d, 4.0, 25.0)
     }
     let ns = std.perf.now_ns() - t0
     let ms = ns.to_f64() / (iters.to_f64() * 1000000.0)
@@ -311,11 +402,32 @@ fn cmd_bench(backend: BackendKind) needs { std.sys.Stdio, MetalHost } fails { st
     bench_one_shape("moe_up   ", GgmlType.Q2_K, 2560, 2304, iters, use_metal)?
     bench_one_shape("moe_down ", GgmlType.Q6_K, 2304, 1280, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.Q8_0, 2560, 2304, iters, use_metal)?
+    if use_metal {
+        bench_one_shape("lm_head  ", GgmlType.Q6_K, 201024, 2304, 8, true)?
+    }
     print_line("Inkling 2 Mini Full MoE Layer (8 active experts, d=2304, ff=1280):")?
     let moe_iters: u64 = if use_metal { 20 } else { 2 }
     bench_moe_layer("moe_layer", GgmlType.NVFP4, 8, 2304, 1280, moe_iters, use_metal)?
     bench_moe_layer("moe_layer", GgmlType.IQ4_XS, 8, 2304, 1280, moe_iters, use_metal)?
     bench_moe_layer("moe_layer", GgmlType.Q4_K, 8, 2304, 1280, moe_iters, use_metal)?
+    if use_metal {
+        let m_tok: u64 = 32
+        let nr: u64 = 2560
+        let nc: u64 = 2304
+        let raw = make_zero_bytes(nr * ggml_row_bytes(GgmlType.IQ4_XS, nc))
+        let h = metal_register_matrix(GgmlType.IQ4_XS, raw, nc)
+        defer { metal_release_buffer(h) }
+        let xm = zeros_f32(m_tok * nc)
+        let om = zeros_f32(m_tok * nr)
+        let _ = metal_matmul_handle(GgmlType.IQ4_XS, h, nr, nc, m_tok, xm, mut om)
+        let t0 = std.perf.now_ns()
+        for _it in 0..10u64 {
+            let _ = metal_matmul_handle(GgmlType.IQ4_XS, h, nr, nc, m_tok, xm, mut om)
+        }
+        let ms_x100 = (std.perf.now_ns() - t0) / 100000
+        let _ = om[0].black_box()
+        print_line("  prefill_gemm (iq4_xs, 32x2560x2304): ${ms_x100 / 100}.${ms_x100 % 100} ms/32tok")?
+    }
 }
 
 fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {

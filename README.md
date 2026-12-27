@@ -10,14 +10,15 @@ Built specifically to run a 26.4B sparse looped MoE model inside **16 GB of unif
 
 General-purpose engines treat Inkling 2 Mini's 26.4B weights and 48 logical layers uniformly. `inkling-blood` takes advantage of the model's exact structure:
 
-1. **NVMe/SSD MoE Expert LRU Cache** — Only ~3.4B–5.4B parameters are active per token. Attention, norms, short convolutions, routers, embeddings, and loop controllers stay pinned in RAM (**~0.83 GB** at 4-bit). MoE expert slabs (`ffn_gate_up_exps` / `ffn_down_exps`) stay on disk and are streamed on demand via exact byte-offset reads (`std.sys.Fs.read_exact_at`) under a strict byte budget. Eviction prefers dropping non-core experts first so middle-core layers (`[6..18)`), reused 3× per token, stay hot.
-2. **Hybrid Quantized KV Cache (~36× smaller)** —
+1. **NVMe/SSD MoE Expert LFU-LRU Cache (`F_NOCACHE` + Recycled `MTLBuffer` Pool)** — Only ~3.4B–5.4B parameters are active per token. Attention, norms, short convolutions, routers, and loop controllers stay pinned in RAM (**~1.11 GB** on `UD-IQ4_XS`), while `token_embd.weight` (~492 MB) is streamed row-by-row (~2.4 KB/token). MoE expert slabs (`ffn_gate_up_exps` / `ffn_down_exps`) stay on disk and are parallel-`pread` (`dispatch_apply` + `F_NOCACHE`, zero OS page-cache bloat) directly into recycled unified-memory `MTLBuffer`s under a strict byte budget. Eviction prioritizes keeping loop-core layers (`[6..18)`, reused 3× per token) and high-frequency experts hot.
+2. **Live-RAM System Health Guardian** — Automatically queries macOS `HOST_VM_INFO64` reclaimable RAM and Metal's `recommendedMaxWorkingSetSize` (`11.84 GB` on 16 GB M3), capping default `--expert-cache-mb 0` (auto) strictly under safe live headroom so macOS stays responsive with **near-zero SSD swap writes**.
+3. **Hybrid Quantized KV Cache (~32–36× smaller)** —
    - **Sliding-window layers** (20/24 physical → 40/48 slots): fixed circular ring buffers of length `min(max_ctx, sliding_window)` (`O(1024)` memory regardless of context length).
    - **Full-attention layers** (4/24 physical → 8/48 slots): paged on-demand allocation (64 tokens per page; starts at 0 bytes).
    - Supports `q4_0`, `q8_0`, `f16`, and `f32` KV quantization.
-3. **Zero-Allocation Decode Loop** — Single-token scratch buffers are allocated once and reused across all 48 logical layer visits.
-4. **Fused Quantized Dot Products (14 GGML Formats)** — `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, and `NVFP4` rows are dotted directly in place on both CPU and Apple Silicon Metal GPU with no full-matrix dequantization buffers.
-5. **Fused 4-Wave Concurrent GPU MoE Pipeline** — All active `top-k` experts for a layer (`gate_up → SiTU → down → weighted_accum`) execute inside **one** `MTLCommandBuffer` using a concurrent compute encoder (`MTLDispatchTypeConcurrent`) with 3 intra-GPU buffer barriers and batch-eviction protection, cutting per-layer host↔GPU syncs by ~16× and reaching **~25–34 GB/s** on Apple M3 (**10–45× faster** than CPU).
+4. **Apple Silicon Dual-Accelerator Pipeline (Metal GPU + AMX)** —
+   - **Metal GPU (14 GGML formats, up to 72.4 GB/s on M3)**: `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, and `NVFP4` (with per-expert `.scale` tensors) run via 128-byte coalesced SIMD-group kernels, concurrent 6–8 matrix attention batches, 4-wave fused single-command-buffer MoE (`inkling_metal_moe_layer`), and 16-expert grouped batched GPU prefill (`inkling_metal_moe_prefill_batch`).
+   - **Apple AMX (`Accelerate.framework` / `vDSP` / `vecLib`)**: `loop_control` (226 MB/token), MoE router, Block AttnRes, relative-position sink attention, RMSNorm, and unrolled causal short convolutions run synchronously with <2 µs latency and zero GPU sync overhead.
 
 ### Budget on Apple M3 16 GB (`32K` context, `q4_0` KV)
 
@@ -61,7 +62,7 @@ Matches `thinkingmachines/Inkling-2-Mini` and `ggml-org/llama.cpp`'s `src/models
 - **macOS 15+ arm64** for the Metal compute bridge (other platforms automatically fall back to the pure-Blood CPU kernels)
 
 ```bash
-# Run all 36 unit & end-to-end tests (includes all 14 Metal GPU kernels & fused MoE equivalence)
+# Run all 39 unit & end-to-end tests (includes all 14 Metal GPU kernels, fused MoE & batched prefill equivalence)
 blood test --engine native
 
 # Check, lint, and build the release binary
@@ -115,19 +116,22 @@ The standalone script also honors `INKLING_MODEL_REPO`, `INKLING_MODEL_FILE`, an
 The model path is optional on `inkling run`. If the file is not present locally, it downloads automatically before loading (pass `--no-download` to disable):
 
 ```bash
-# Uses default path models/Inkling-2-Mini-UD-Q4_K_M.gguf (or UD-IQ4_XS with --quant iq4)
+# Auto-guarded Metal run with Inkling 2 chat template & live UTF-8 streaming
 ./inkling run --quant iq4 \
-  --prompt "hello world" \
-  --max-tokens 64 \
-  --expert-cache-mb 8500 \
+  --chat \
+  --prompt "Explain how Apple Silicon unified memory speeds up LLM inference." \
+  --max-tokens 128 \
   --kv q4 \
-  --ctx 16384 \
-  --backend metal \
-  --temp 0.0 \
-  --seed 42
+  --ctx 16384
 
-# Explicit path, disable auto-download
-./inkling run /path/to/inkling-2-mini.gguf --no-download --prompt "hello" --backend cpu
+# Explicit expert cache cap + stage profiler
+./inkling run models/Inkling-2-Mini-UD-IQ4_XS.gguf --no-download \
+  --prompt "The capital of France is" \
+  --max-tokens 32 \
+  --expert-cache-mb 7200 \
+  --kv f16 \
+  --temp 0.0 \
+  --profile
 ```
 
 | Flag | Default | Description |
@@ -135,27 +139,37 @@ The model path is optional on `inkling run`. If the file is not present locally,
 | `--quant q4\|iq4\|nvfp4\|q3` | `q4` | Model preset when path is omitted (`UD-Q4_K_M`, `UD-IQ4_XS`, `NVFP4`, or `UD-Q3_K_XL`) |
 | `--no-download` | off | Fail instead of auto-downloading when model is missing |
 | `--prompt TEXT` | `"hello"` | Input prompt |
+| `--chat` | off | Wrap prompt in the checkpoint's native chat template (official Inkling 2 `<|message_user|>` / `<|message_model|>` or ChatML) |
+| `--system TEXT` | `""` | Optional system prompt (implies `--chat`) |
+| `--no-stream` | off | Buffer output instead of live UTF-8 token streaming |
+| `--profile` | off | Print per-stage millisecond breakdown (`ctrl_norm`, `attn_proj`, `attn_core`, `moe_io`, `moe_gpu`, `lm_head`) |
 | `--max-tokens N` | `32` | Maximum tokens to generate |
 | `--ctx N` | `4096` | Context window length (SWA slots stay capped at `1024`) |
-| `--expert-cache-mb M` | `0` (all) | Strict RAM ceiling in MB for the MoE expert LRU cache |
+| `--expert-cache-mb M` | `0` (auto) | Strict RAM ceiling in MB for the MoE expert cache (`0` = live-RAM System Health Guardian) |
 | `--kv q4\|q8\|f16\|f32` | `q8` | KV cache quantization mode |
-| `--backend auto\|cpu\|metal` | `cpu` | Compute backend (`auto`/`metal` fall back to CPU if unavailable) |
+| `--backend auto\|cpu\|metal` | `metal` | Compute backend (`auto`/`metal` fall back to CPU if unavailable) |
 | `--temp F` | `0.0` | Sampling temperature (`0.0` = greedy argmax) |
 | `--seed N` | `42` | Deterministic PRNG seed for sampling |
 
-### 6. Benchmark production matrix shapes & fused MoE layers (CPU vs. Metal)
-```bash
-./inkling bench --backend cpu
-./inkling bench --backend metal
-```
+### 6. Real-Checkpoint Benchmark vs. `llama.cpp` (Apple M3 16 GB)
 
-Measured on **Apple M3 (8 CPU / 10 GPU cores, 16 GB unified memory)** for a full production MoE layer (`8` active experts, `d=2304`, `ff=1280`, ~36–38 MB/layer):
+Head-to-head on **Apple M3 (8 CPU / 10 GPU cores, 16 GB unified memory)** running the exact same **14.65 GB `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf`** (`--ctx 4096`, greedy `--temp 0.0`):
 
-| Format | CPU (`ms/layer`) | Metal Fused 1-CmdBuf (`ms/layer`) | Effective Bandwidth | Speedup |
+| Metric | `llama.cpp` (default) | `llama.cpp` (`--load-mode none --cache-type-k/v q4_0`) | `inkling-blood` (`--expert-cache-mb 6000`, `--kv f16`) | `inkling-blood` (64-tok `--chat`, `7200 MB` / auto) |
 |---|---:|---:|---:|---:|
-| `IQ4_XS` (35.8 MB) | `21.71 ms` | **`1.10 ms`** | **`34.1 GB/s`** | **19.7×** |
-| `Q4_K` (37.9 MB) | `67.12 ms` | **`1.47 ms`** | **`26.9 GB/s`** | **45.7×** |
-| `NVFP4` (37.9 MB) | `17.07 ms` | **`1.60 ms`** | **`24.8 GB/s`** | **10.7×** |
+| **Greedy Token Parity (32 tok)** | Reference | Exact match | **100% token-for-token identical** | Coherent chat |
+| **Model Load Time** | `25.87 s` | `22.33 s` | **`0.84 s`** (**27–31× faster**) | **`0.79 s`** |
+| **Prompt Eval** | `0.53 tok/s` | `0.69 tok/s` | **`3.0 tok/s`** (**4.4–5.8× faster**) | **`4.6–5.3 tok/s`** |
+| **Token Generation** | `0.33 tok/s` | `0.73 tok/s` | **`3.5 tok/s`** (**4.8–10.6× faster**) | **`4.5–5.7 tok/s`** |
+| **Total Wall-Clock (32 tok)** | `144.90 s` | `75.22 s` | **`11.6 s`** (**6.5–12.5× faster**) | — |
+| **Peak Physical Memory** | `2.14 GB` (759K page faults) | **`16.07 GB`** (100% of RAM) | **`7.89 GB`** | **`7.09–8.57 GB`** |
+| **macOS Swap Delta** | `+650 MB` (+1 GB swap file) | **`+4,564 MB`** (+6.1 GB swap files) | **`+306 MB`** (0 new swap files) | **`-64 MB` (auto) / `+392 MB`** |
+
+Production kernel microbenchmarks (`./inkling bench --backend metal`):
+- `lm_head` (`Q6_K`, `201024×2304`, 362.3 MB): **`5.24 ms/op` (`72.4 GB/s`)**
+- `moe_layer` (`NVFP4`, top-8, 37.9 MB, 1 cmdbuf): **`0.70 ms/layer` (`56.4 GB/s`)**
+- `moe_layer` (`IQ4_XS`, top-8, 35.8 MB, 1 cmdbuf): **`0.76 ms/layer` (`48.9 GB/s`)**
+- `prefill_gemm` (`IQ4_XS`, `32×2560×2304`): **`1.55 ms / 32 tok`**
 
 ---
 
@@ -201,22 +215,21 @@ Safe daily-driver baseline for a 16 GB Apple M3:
 | `engine/kv_cache.blood` | Hybrid SWA ring-buffer + 64-token paged full-attention KV cache and short-conv history |
 | `engine/expert_cache.blood` | Disk-backed MoE expert LRU cache with strict byte cap, single-copy Metal handles, loop-core & batch eviction protection |
 | `engine/weights.blood` | `QuantMatrix`, `LayerWeights`, `InklingModel`, axis/superblock validation, and `errdefer` Metal cleanup |
-| `engine/forward.blood` | `ScratchBuffers`, batched attention dispatch, fused GPU MoE dispatch, and 3-stage looped `forward_token_opt` |
-| `engine/tokenizer.blood` | Byte-level ranked BPE tokenizer (GPT-2 & Inkling/o200k), special-token fast-path, lossy UTF-8 decoder |
+| `engine/forward.blood` | `ScratchBuffers`, 6–8 matrix concurrent attention batch, fused GPU MoE dispatch, AMX ops, stage profiler |
+| `engine/prefill.blood` | Grouped-by-expert batched Metal GEMM prefill (`16` experts / command buffer, 1 SSD read per expert/batch) |
+| `engine/tokenizer.blood` | Byte-level ranked BPE tokenizer (GPT-2 & Inkling/o200k), UTF-8 token streamer, official Inkling 2 chat template |
 | `engine/sampler.blood` | Greedy argmax, temperature, top-k, and top-p sampling with deterministic `xorshift64` PRNG |
-| `gpu/metal.blood` | Blood `extern service MetalHost` wrapper (14 quant types, batched GEMV, fused `metal_moe_layer`, telemetry) |
-| `csrc/kernels_msl.h` | Standalone MSL compute shaders for all 14 GGML types + fused `situ_activate` & `moe_weighted_accum` |
-| `csrc/metal_bridge.m` | ObjC Metal device, persistent handle table, concurrent multi-GEMV & 4-wave fused MoE encoder |
+| `gpu/metal.blood` | Blood `extern service MetalHost` wrapper (Metal GPU + Accelerate AMX + `F_NOCACHE` pread + memory health telemetry) |
+| `csrc/kernels_msl.h` | Standalone 128B-coalesced MSL shaders (14 GEMV/GEMM formats, `NR=2` `Q8_0`/`NVFP4`, fused SiTU + accum) |
+| `csrc/metal_bridge.m` | ObjC Metal device, handle table, `F_NOCACHE` parallel `pread`, concurrent multi-x batch & fused MoE/prefill encoders |
+| `csrc/ops_accel.m` | Apple Silicon AMX (`cblas_sgemv`) / `vDSP` / `vecLib` kernels + `task_vm_info.phys_footprint` & `HOST_VM_INFO64` |
 | `csrc/pretokenizer.m` | Zero-substring-alloc Foundation Unicode BPE pre-tokenizer (GPT-2 & o200k) |
 | `scripts/download-model.sh` | Standalone resumable Hugging Face GGUF downloader |
-| `tests/*_tests.blood` | 36 native unit, tokenizer, cache, E2E, and M3 Metal GPU equivalence/concurrency/leak tests |
+| `tests/*_tests.blood` | 39 native unit, tokenizer, cache, batched prefill, E2E, and M3 Metal GPU equivalence/concurrency/leak tests |
 
 ---
 
 ## Current limitations & roadmap
 
 - **Text-only**: Vision encoder (`inkling2_vision`) and multi-token prediction (`mtp_config`) heads are not yet implemented.
-- **Single-Copy Metal Unified Memory & Fused MoE**: Weights registered on Apple Silicon `MTLResourceStorageModeShared` drop their redundant host `Vec<u8>`, keeping RAM at `1×`. All 14 GGML quant types run on GPU via 32-lane SIMD-group (`simd_sum`) shaders, with concurrent batched attention projections and a 4-wave single-command-buffer fused MoE layer (`inkling_metal_moe_layer`).
-- **Quantization coverage**: 100% of tensor types in `unsloth/Inkling-2-Mini-UD-Q4_K_M.gguf` (15.47 GB), `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf` (14.65 GB), `ggml-org/Inkling-2-Mini-NVFP4.gguf` (16.42 GB), and `ggml-org/Inkling-2-Mini-IQ4_NL.gguf` (16.42 GB) are supported on both CPU and Metal. Ultra-low-bit grid quants (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) used by `UD-Q3_K_XL` / `UD-IQ3_XXS` are not yet implemented.
-- **Tokenizer**: Full byte-level ranked BPE with GPT-2 and Inkling/o200k Unicode pre-tokenization (`csrc/pretokenizer.m`), whole-piece lookup, and split multi-byte UTF-8 decoding.
-- **Single-token decode**: `prefill` processes prompt tokens sequentially through `forward_token_opt` (skipping `lm_head` on intermediate prompt tokens) without batched GEMM.
+- **Quantization coverage**: 100% of tensor types in `unsloth/Inkling-2-Mini-UD-Q4_K_M.gguf` (15.47 GB), `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf` (14.65 GB, token-for-token verified against `llama.cpp`), `ggml-org/Inkling-2-Mini-NVFP4.gguf` (16.42 GB), and `ggml-org/Inkling-2-Mini-IQ4_NL.gguf` (16.42 GB) are supported on both CPU and Metal. Ultra-low-bit grid quants (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) used by `UD-Q3_K_XL` / `UD-IQ3_XXS` remain optional future additions.

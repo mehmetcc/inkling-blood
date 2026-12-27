@@ -37,6 +37,8 @@ pub struct ScratchBuffers {
     pub sel_w: Vec<f32>
     pub moe_gu_handles: Vec<u64>
     pub moe_dn_handles: Vec<u64>
+    pub moe_gu_scales: Vec<f32>
+    pub moe_eff_w: Vec<f32>
     pub moe_accum: Vec<f32>
     pub ffn_normed: Vec<f32>
     pub exp_gate_up: Vec<f32>
@@ -54,7 +56,9 @@ pub struct ScratchBuffers {
     pub prelude_blocks: Vec<f32>
     pub prev_bank: Vec<f32>
     pub prev_out: Vec<f32>
+    pub qkv_x: Vec<f32>
     pub batch_out: Vec<f32>
+    pub prof_ns: Vec<u64>
 }
 
 fn make_false_bools(n: u64) -> Vec<bool> {
@@ -123,6 +127,8 @@ pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
         sel_w: zeros_f32(cfg.n_expert_used),
         moe_gu_handles: make_zero_u64s(cfg.n_expert_used),
         moe_dn_handles: make_zero_u64s(cfg.n_expert_used),
+        moe_gu_scales: zeros_f32(cfg.n_expert_used),
+        moe_eff_w: zeros_f32(cfg.n_expert_used),
         moe_accum: zeros_f32(d),
         ffn_normed: zeros_f32(d),
         exp_gate_up: zeros_f32(cfg.n_ff_exp * 2),
@@ -140,7 +146,9 @@ pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
         prelude_blocks: zeros_f32(max_blocks * d),
         prev_bank: zeros_f32(max_blocks * d),
         prev_out: zeros_f32(d),
-        batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head),
+        qkv_x: zeros_f32(d * 3),
+        batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head + max_taps * 2),
+        prof_ns: make_zero_u64s(6),
     }
 }
 
@@ -229,24 +237,30 @@ fn run_layer(
     let l = model.layers[ip]
     let is_swa = l.is_swa
 
+    let t_s0 = std.perf.now_ns()
     // Save residual stream input inpSA
     copy_f32(sc.cur, mut sc.inp_sa)
 
     // Block Attention Residuals for Q, K, V attention inputs
+    let use_accel = backend == BackendKind.Metal
     if l.has_attn_res_query {
         let n_queries: u64 = if is_swa { 1 } else { 3 }
-        attn_res_mix(
-            sc.blocks[0..(n_blocks * d)],
-            n_blocks,
-            sc.cur,
-            d,
-            l.attn_res_query,
-            n_queries,
-            eps,
-            mut sc.norm_scratch,
-            mut sc.score_scratch,
-            mut sc.mix_out,
-        )
+        if use_accel {
+            MetalHost.accel_attn_res_mix(sc.blocks[0..(n_blocks * d)], sc.cur, l.attn_res_query, mut sc.mix_out, n_blocks, d, n_queries, eps)
+        } else {
+            attn_res_mix(
+                sc.blocks[0..(n_blocks * d)],
+                n_blocks,
+                sc.cur,
+                d,
+                l.attn_res_query,
+                n_queries,
+                eps,
+                mut sc.norm_scratch,
+                mut sc.score_scratch,
+                mut sc.mix_out,
+            )
+        }
         copy_f32(sc.mix_out[0..d], mut sc.q_inp)
         if is_swa {
             copy_f32(sc.q_inp, mut sc.k_inp)
@@ -261,60 +275,141 @@ fn run_layer(
         copy_f32(sc.cur, mut sc.v_inp)
     }
 
-    // Cross-pass loop controller gating on Q, K, V inputs
+    // Cross-pass loop controller gating on Q, K, V inputs (AMX accelerated on Metal!)
     if has_messages && l.loop_w.present {
         let rank = cfg.loop_cfg.gate_rank
         let c0 = l.loop_w.ctrls[0]
-        loop_control(sc.q_inp, sc.msg_out[0..d], d, rank, eps, c0.down, c0.gain, c0.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        if use_accel {
+            MetalHost.accel_loop_control(sc.q_inp, sc.msg_out[0..d], c0.down, c0.gain, c0.forget, mut sc.ctrl_tmp, d, rank, eps)
+        } else {
+            loop_control(sc.q_inp, sc.msg_out[0..d], d, rank, eps, c0.down, c0.gain, c0.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        }
         copy_f32(sc.ctrl_tmp, mut sc.q_inp)
         let c1 = l.loop_w.ctrls[1]
-        loop_control(sc.k_inp, sc.msg_out[d..(2 * d)], d, rank, eps, c1.down, c1.gain, c1.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        if use_accel {
+            MetalHost.accel_loop_control(sc.k_inp, sc.msg_out[d..(2 * d)], c1.down, c1.gain, c1.forget, mut sc.ctrl_tmp, d, rank, eps)
+        } else {
+            loop_control(sc.k_inp, sc.msg_out[d..(2 * d)], d, rank, eps, c1.down, c1.gain, c1.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        }
         copy_f32(sc.ctrl_tmp, mut sc.k_inp)
         let c2 = l.loop_w.ctrls[2]
-        loop_control(sc.v_inp, sc.msg_out[(2 * d)..(3 * d)], d, rank, eps, c2.down, c2.gain, c2.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        if use_accel {
+            MetalHost.accel_loop_control(sc.v_inp, sc.msg_out[(2 * d)..(3 * d)], c2.down, c2.gain, c2.forget, mut sc.ctrl_tmp, d, rank, eps)
+        } else {
+            loop_control(sc.v_inp, sc.msg_out[(2 * d)..(3 * d)], d, rank, eps, c2.down, c2.gain, c2.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        }
         copy_f32(sc.ctrl_tmp, mut sc.v_inp)
     }
 
     // Input RMSNorms
     if is_swa {
-        rms_norm(sc.q_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+        if use_accel {
+            MetalHost.accel_rms_norm(sc.q_inp, l.attn_norm, mut sc.ctrl_tmp, eps)
+        } else {
+            rms_norm(sc.q_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+        }
         copy_f32(sc.ctrl_tmp, mut sc.q_inp)
         if has_messages {
-            rms_norm(sc.k_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            if use_accel {
+                MetalHost.accel_rms_norm(sc.k_inp, l.attn_norm, mut sc.ctrl_tmp, eps)
+            } else {
+                rms_norm(sc.k_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            }
             copy_f32(sc.ctrl_tmp, mut sc.k_inp)
-            rms_norm(sc.v_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            if use_accel {
+                MetalHost.accel_rms_norm(sc.v_inp, l.attn_norm, mut sc.ctrl_tmp, eps)
+            } else {
+                rms_norm(sc.v_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            }
             copy_f32(sc.ctrl_tmp, mut sc.v_inp)
         } else {
             copy_f32(sc.q_inp, mut sc.k_inp)
             copy_f32(sc.q_inp, mut sc.v_inp)
         }
     } else {
-        rms_norm(sc.q_inp, l.attn_q_inp_norm, eps, mut sc.ctrl_tmp)
-        copy_f32(sc.ctrl_tmp, mut sc.q_inp)
-        rms_norm(sc.k_inp, l.attn_k_inp_norm, eps, mut sc.ctrl_tmp)
-        copy_f32(sc.ctrl_tmp, mut sc.k_inp)
-        rms_norm(sc.v_inp, l.attn_v_inp_norm, eps, mut sc.ctrl_tmp)
-        copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+        if use_accel {
+            MetalHost.accel_rms_norm(sc.q_inp, l.attn_q_inp_norm, mut sc.ctrl_tmp, eps)
+            copy_f32(sc.ctrl_tmp, mut sc.q_inp)
+            MetalHost.accel_rms_norm(sc.k_inp, l.attn_k_inp_norm, mut sc.ctrl_tmp, eps)
+            copy_f32(sc.ctrl_tmp, mut sc.k_inp)
+            MetalHost.accel_rms_norm(sc.v_inp, l.attn_v_inp_norm, mut sc.ctrl_tmp, eps)
+            copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+        } else {
+            rms_norm(sc.q_inp, l.attn_q_inp_norm, eps, mut sc.ctrl_tmp)
+            copy_f32(sc.ctrl_tmp, mut sc.q_inp)
+            rms_norm(sc.k_inp, l.attn_k_inp_norm, eps, mut sc.ctrl_tmp)
+            copy_f32(sc.ctrl_tmp, mut sc.k_inp)
+            rms_norm(sc.v_inp, l.attn_v_inp_norm, eps, mut sc.ctrl_tmp)
+            copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+        }
     }
 
-    // Projections: Q, K, V, R, sinks, and output gate.
-    // On Metal, batch all projections sharing `sc.q_inp` into ONE MTLCommandBuffer!
+    let t_s1 = std.perf.now_ns()
+    sc.prof_ns[0] = sc.prof_ns[0] + (t_s1 - t_s0)
+
+    // Projections: Q, K, V, R, sinks, output gate (and dynamic conv taps on full-attn).
+    // On Metal, batch ALL 6 (SWA) or ALL 8 (full-attn) projections into ONE concurrent
+    // MTLCommandBuffer regardless of whether Q/K/V inputs differ!
     let n_r = n_rel * n_head
+    let n_taps = n_conv * n_head_kv
     let qkv_shared = is_swa && !has_messages
     let gate_computed = false
+    let taps_computed = false
     if backend == BackendKind.Metal
         && l.wq.mtl_handle != 0
+        && l.wk.mtl_handle != 0
+        && l.wv.mtl_handle != 0
         && l.attn_rel.mtl_handle != 0
         && l.attn_sink_proj.mtl_handle != 0
         && l.wqkv_gate.mtl_handle != 0 {
-        let can_batch6 = qkv_shared && l.wk.mtl_handle != 0 && l.wv.mtl_handle != 0
-        if can_batch6 {
-            let o1 = n_q
-            let o2 = o1 + n_kv
-            let o3 = o2 + n_kv
-            let o4 = o3 + n_r
-            let o5 = o4 + n_head
-            let tot = o5 + n_q
+        let o1 = n_q
+        let o2 = o1 + n_kv
+        let o3 = o2 + n_kv
+        let o4 = o3 + n_r
+        let o5 = o4 + n_head
+        let o6 = o5 + n_q
+        let x_k: u32 = if qkv_shared { 0 } else { d.to_u32() }
+        let x_v: u32 = if qkv_shared { 0 } else { (2 * d).to_u32() }
+        copy_f32(sc.q_inp, mut sc.qkv_x[0..d])
+        if !qkv_shared {
+            copy_f32(sc.k_inp, mut sc.qkv_x[d..(2 * d)])
+            copy_f32(sc.v_inp, mut sc.qkv_x[(2 * d)..(3 * d)])
+        }
+        if !is_swa && l.attn_k_conv_proj.mtl_handle != 0 && l.attn_v_conv_proj.mtl_handle != 0 {
+            let o7 = o6 + n_taps
+            let tot = o7 + n_taps
+            let tys: [u32; 8] = [
+                ggml_type_to_u32(l.wq.ty),
+                ggml_type_to_u32(l.wk.ty),
+                ggml_type_to_u32(l.wv.ty),
+                ggml_type_to_u32(l.attn_rel.ty),
+                ggml_type_to_u32(l.attn_sink_proj.ty),
+                ggml_type_to_u32(l.wqkv_gate.ty),
+                ggml_type_to_u32(l.attn_k_conv_proj.ty),
+                ggml_type_to_u32(l.attn_v_conv_proj.ty),
+            ]
+            let hs: [u64; 8] = [
+                l.wq.mtl_handle, l.wk.mtl_handle, l.wv.mtl_handle,
+                l.attn_rel.mtl_handle, l.attn_sink_proj.mtl_handle, l.wqkv_gate.mtl_handle,
+                l.attn_k_conv_proj.mtl_handle, l.attn_v_conv_proj.mtl_handle,
+            ]
+            let rws: [u32; 8] = [n_q.to_u32(), n_kv.to_u32(), n_kv.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32(), n_taps.to_u32(), n_taps.to_u32()]
+            let ofs: [u32; 8] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32(), o4.to_u32(), o5.to_u32(), o6.to_u32(), o7.to_u32()]
+            let xofs: [u32; 8] = [0, x_k, x_v, 0, 0, 0, x_k, x_v]
+            if metal_matvec_batch_mx(tys, hs, rws, ofs, xofs, sc.qkv_x, mut sc.batch_out, d, tot) {
+                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
+                copy_f32(sc.batch_out[o1..o2], mut sc.k_raw)
+                copy_f32(sc.batch_out[o2..o3], mut sc.v_raw)
+                copy_f32(sc.batch_out[o3..o4], mut sc.r_vec)
+                copy_f32(sc.batch_out[o4..o5], mut sc.sinks)
+                copy_f32(sc.batch_out[o5..o6], mut sc.gate_vec)
+                copy_f32(sc.batch_out[o6..o7], mut sc.k_taps)
+                copy_f32(sc.batch_out[o7..tot], mut sc.v_taps)
+                gate_computed = true
+                taps_computed = true
+            }
+        } else {
+            let tot = o6
             let tys: [u32; 6] = [
                 ggml_type_to_u32(l.wq.ty),
                 ggml_type_to_u32(l.wk.ty),
@@ -324,45 +419,19 @@ fn run_layer(
                 ggml_type_to_u32(l.wqkv_gate.ty),
             ]
             let hs: [u64; 6] = [
-                l.wq.mtl_handle,
-                l.wk.mtl_handle,
-                l.wv.mtl_handle,
-                l.attn_rel.mtl_handle,
-                l.attn_sink_proj.mtl_handle,
-                l.wqkv_gate.mtl_handle,
+                l.wq.mtl_handle, l.wk.mtl_handle, l.wv.mtl_handle,
+                l.attn_rel.mtl_handle, l.attn_sink_proj.mtl_handle, l.wqkv_gate.mtl_handle,
             ]
             let rws: [u32; 6] = [n_q.to_u32(), n_kv.to_u32(), n_kv.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
             let ofs: [u32; 6] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32(), o4.to_u32(), o5.to_u32()]
-            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
+            let xofs: [u32; 6] = [0, x_k, x_v, 0, 0, 0]
+            if metal_matvec_batch_mx(tys, hs, rws, ofs, xofs, sc.qkv_x, mut sc.batch_out, d, tot) {
                 copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
                 copy_f32(sc.batch_out[o1..o2], mut sc.k_raw)
                 copy_f32(sc.batch_out[o2..o3], mut sc.v_raw)
                 copy_f32(sc.batch_out[o3..o4], mut sc.r_vec)
                 copy_f32(sc.batch_out[o4..o5], mut sc.sinks)
                 copy_f32(sc.batch_out[o5..tot], mut sc.gate_vec)
-                gate_computed = true
-            }
-        } else {
-            let o1 = n_q
-            let o2 = o1 + n_r
-            let o3 = o2 + n_head
-            let tot = o3 + n_q
-            let tys: [u32; 4] = [
-                ggml_type_to_u32(l.wq.ty),
-                ggml_type_to_u32(l.attn_rel.ty),
-                ggml_type_to_u32(l.attn_sink_proj.ty),
-                ggml_type_to_u32(l.wqkv_gate.ty),
-            ]
-            let hs: [u64; 4] = [l.wq.mtl_handle, l.attn_rel.mtl_handle, l.attn_sink_proj.mtl_handle, l.wqkv_gate.mtl_handle]
-            let rws: [u32; 4] = [n_q.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
-            let ofs: [u32; 4] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32()]
-            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
-                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
-                copy_f32(sc.batch_out[o1..o2], mut sc.r_vec)
-                copy_f32(sc.batch_out[o2..o3], mut sc.sinks)
-                copy_f32(sc.batch_out[o3..tot], mut sc.gate_vec)
-                dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
-                dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
                 gate_computed = true
             }
         }
@@ -375,17 +444,33 @@ fn run_layer(
         dispatch_matvec_h(backend, l.attn_sink_proj.ty, l.attn_sink_proj.mtl_handle, l.attn_sink_proj.data, 0, n_head, d, sc.q_inp, mut sc.sinks)
     }
 
+    let t_s2 = std.perf.now_ns()
+    sc.prof_ns[1] = sc.prof_ns[1] + (t_s2 - t_s1)
+
     // Short causal conv on K and V (with dynamic per-head taps on full-attention layers)
     let k_hist_off = kv.conv_offset(il, 0)
     let v_hist_off = kv.conv_offset(il, n_kv)
+    let empty_f32: [f32; 0] = []
     if is_swa {
-        causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
-        causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+        if use_accel {
+            MetalHost.accel_short_conv(sc.k_raw, l.attn_k_conv, mut kv.conv_state, k_hist_off, empty_f32, n_conv, 0, mut sc.k_conv)
+            MetalHost.accel_short_conv(sc.v_raw, l.attn_v_conv, mut kv.conv_state, v_hist_off, empty_f32, n_conv, 0, mut sc.v_conv)
+        } else {
+            causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
+            causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+        }
     } else {
-        dispatch_matvec_h(backend, l.attn_k_conv_proj.ty, l.attn_k_conv_proj.mtl_handle, l.attn_k_conv_proj.data, 0, n_conv * n_head_kv, d, sc.k_inp, mut sc.k_taps)
-        dispatch_matvec_h(backend, l.attn_v_conv_proj.ty, l.attn_v_conv_proj.mtl_handle, l.attn_v_conv_proj.data, 0, n_conv * n_head_kv, d, sc.v_inp, mut sc.v_taps)
-        causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(sc.k_taps), n_head_kv, mut sc.k_conv)
-        causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(sc.v_taps), n_head_kv, mut sc.v_conv)
+        if !taps_computed {
+            dispatch_matvec_h(backend, l.attn_k_conv_proj.ty, l.attn_k_conv_proj.mtl_handle, l.attn_k_conv_proj.data, 0, n_taps, d, sc.k_inp, mut sc.k_taps)
+            dispatch_matvec_h(backend, l.attn_v_conv_proj.ty, l.attn_v_conv_proj.mtl_handle, l.attn_v_conv_proj.data, 0, n_taps, d, sc.v_inp, mut sc.v_taps)
+        }
+        if use_accel {
+            MetalHost.accel_short_conv(sc.k_raw, l.attn_k_conv, mut kv.conv_state, k_hist_off, sc.k_taps, n_conv, n_head_kv, mut sc.k_conv)
+            MetalHost.accel_short_conv(sc.v_raw, l.attn_v_conv, mut kv.conv_state, v_hist_off, sc.v_taps, n_conv, n_head_kv, mut sc.v_conv)
+        } else {
+            causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(sc.k_taps), n_head_kv, mut sc.k_conv)
+            causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(sc.v_taps), n_head_kv, mut sc.v_conv)
+        }
     }
 
     // Q/K/R L2 clipping & V gamma-free RMSNorm
@@ -424,22 +509,40 @@ fn run_layer(
             let h = kh * gqa_ratio + g
             let q_off = h * hd
             let r_off = h * n_rel
-            rel_pos_attn_head(
-                sc.q_vec[q_off..(q_off + hd)],
-                sc.r_vec[r_off..(r_off + n_rel)],
-                l.attn_rel_bias,
-                n_rel,
-                n_extent,
-                sc.sinks[h],
-                hd,
-                pos,
-                k_start,
-                k_end,
-                sc.kv_k_win,
-                sc.kv_v_win,
-                mut sc.attn_scores,
-                mut sc.attn_out[q_off..(q_off + hd)],
-            )
+            if use_accel {
+                MetalHost.accel_rel_pos_attn(
+                    sc.q_vec[q_off..(q_off + hd)],
+                    sc.r_vec[r_off..(r_off + n_rel)],
+                    l.attn_rel_bias,
+                    sc.kv_k_win,
+                    sc.kv_v_win,
+                    mut sc.attn_out[q_off..(q_off + hd)],
+                    n_rel,
+                    n_extent,
+                    sc.sinks[h],
+                    hd,
+                    pos,
+                    k_start,
+                    k_end,
+                )
+            } else {
+                rel_pos_attn_head(
+                    sc.q_vec[q_off..(q_off + hd)],
+                    sc.r_vec[r_off..(r_off + n_rel)],
+                    l.attn_rel_bias,
+                    n_rel,
+                    n_extent,
+                    sc.sinks[h],
+                    hd,
+                    pos,
+                    k_start,
+                    k_end,
+                    sc.kv_k_win,
+                    sc.kv_v_win,
+                    mut sc.attn_scores,
+                    mut sc.attn_out[q_off..(q_off + hd)],
+                )
+            }
         }
     }
 
@@ -452,7 +555,13 @@ fn run_layer(
     }
     dispatch_matvec_h(backend, l.wo.ty, l.wo.mtl_handle, l.wo.data, 0, d, n_q, sc.attn_out, mut sc.o_proj)
     let ap_off = kv.conv_offset(il, 2 * n_kv)
-    causal_short_conv_step(sc.o_proj, l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+    if use_accel {
+        MetalHost.accel_short_conv(sc.o_proj, l.attn_post_conv, mut kv.conv_state, ap_off, empty_f32, n_conv, 0, mut sc.attn_post)
+    } else {
+        causal_short_conv_step(sc.o_proj, l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+    }
+    let t_s3 = std.perf.now_ns()
+    sc.prof_ns[2] = sc.prof_ns[2] + (t_s3 - t_s2)
 
     // Block AttnRes boundary: push inpSA to blocks at `ip % block_size == 0`
     let next_n_blocks = n_blocks
@@ -468,34 +577,50 @@ fn run_layer(
     }
 
     // MoE FFN input mix + optional loop controller + RMSNorm
-    attn_res_mix(
-        sc.blocks[0..(next_n_blocks * d)],
-        next_n_blocks,
-        sc.ffn_inp,
-        d,
-        l.ffn_res_query,
-        1,
-        eps,
-        mut sc.norm_scratch,
-        mut sc.score_scratch,
-        mut sc.mix_out,
-    )
+    if use_accel {
+        MetalHost.accel_attn_res_mix(sc.blocks[0..(next_n_blocks * d)], sc.ffn_inp, l.ffn_res_query, mut sc.mix_out, next_n_blocks, d, 1, eps)
+    } else {
+        attn_res_mix(
+            sc.blocks[0..(next_n_blocks * d)],
+            next_n_blocks,
+            sc.ffn_inp,
+            d,
+            l.ffn_res_query,
+            1,
+            eps,
+            mut sc.norm_scratch,
+            mut sc.score_scratch,
+            mut sc.mix_out,
+        )
+    }
     copy_f32(sc.mix_out[0..d], mut sc.cur)
     if has_messages && l.loop_w.present {
         let c3 = l.loop_w.ctrls[3]
-        loop_control(sc.cur, sc.msg_out[(3 * d)..(4 * d)], d, cfg.loop_cfg.gate_rank, eps, c3.down, c3.gain, c3.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        if use_accel {
+            MetalHost.accel_loop_control(sc.cur, sc.msg_out[(3 * d)..(4 * d)], c3.down, c3.gain, c3.forget, mut sc.ctrl_tmp, d, cfg.loop_cfg.gate_rank, eps)
+        } else {
+            loop_control(sc.cur, sc.msg_out[(3 * d)..(4 * d)], d, cfg.loop_cfg.gate_rank, eps, c3.down, c3.gain, c3.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        }
         copy_f32(sc.ctrl_tmp, mut sc.cur)
     }
-    rms_norm(sc.cur, l.ffn_norm, eps, mut sc.ffn_normed)
+    if use_accel {
+        MetalHost.accel_rms_norm(sc.cur, l.ffn_norm, mut sc.ffn_normed, eps)
+    } else {
+        rms_norm(sc.cur, l.ffn_norm, eps, mut sc.ffn_normed)
+    }
 
-    // Route top-k experts (f32 router, zero allocations via ScratchBuffers)
-    for e in 0..cfg.n_experts {
-        let r_off = e * d
-        let acc: f32 = 0.0
-        for j in 0..d {
-            acc = std.f32.fma(l.ffn_gate_inp[r_off + j], sc.ffn_normed[j], acc)
+    // Route top-k experts (AMX cblas_sgemv on Metal, zero allocations via ScratchBuffers)
+    if use_accel {
+        MetalHost.accel_sgemv(l.ffn_gate_inp, sc.ffn_normed, mut sc.router_logits, cfg.n_experts, d)
+    } else {
+        for e in 0..cfg.n_experts {
+            let r_off = e * d
+            let acc: f32 = 0.0
+            for j in 0..d {
+                acc = std.f32.fma(l.ffn_gate_inp[r_off + j], sc.ffn_normed[j], acc)
+            }
+            sc.router_logits[e] = acc
         }
-        sc.router_logits[e] = acc
     }
     let bias_opt: Option<[f32]> = if l.has_exp_bias { .Some(l.ffn_exp_probs_b) } else { .None }
     select_top_k_experts_into(
@@ -510,34 +635,37 @@ fn run_layer(
         mut sc.sel_w,
     )
 
+    // Populate per-expert NVFP4 scales (default 1.0 when tensor has no `.scale`)
+    for k in 0..cfg.n_expert_used {
+        let eid = sc.sel_ids[k]
+        sc.moe_gu_scales[k] = if eid < l.gu_scales.len() { l.gu_scales[eid] } else { 1.0 }
+        let dn_sc = if eid < l.dn_scales.len() { l.dn_scales[eid] } else { 1.0 }
+        sc.moe_eff_w[k] = sc.sel_w[k] * dn_sc
+    }
+
+    let t_s4 = std.perf.now_ns()
+    sc.prof_ns[0] = sc.prof_ns[0] + (t_s4 - t_s3)
+
     // Stream & evaluate active experts via ExpertCache.
-    // On Metal with room for all top-k slabs simultaneously, fuse all active experts
-    // (`gate_up -> SiTU -> down -> weighted_accum`) into ONE MTLCommandBuffer!
+    // On Metal with room for all top-k slabs simultaneously, parallel-pread any misses
+    // directly into recycled MTLBuffers and fuse all active experts into ONE MTLCommandBuffer!
     let desc = model.expert_descs[ip]
     let fused_done = false
     if backend == BackendKind.Metal
         && cfg.n_expert_used > 0
         && cfg.n_expert_used <= 16
         && ec.max_bytes >= cfg.n_expert_used * ec.min_slab_bytes {
-        let batch_tick = ec.clock + 1
-        let all_mtl = true
-        for k in 0..cfg.n_expert_used {
-            let slab_idx = ec.ensure_expert_protected(fd, ip, sc.sel_ids[k], batch_tick)?
-            let gu_h = ec.slabs[slab_idx].gate_up_mtl
-            let dn_h = ec.slabs[slab_idx].down_mtl
-            sc.moe_gu_handles[k] = gu_h
-            sc.moe_dn_handles[k] = dn_h
-            if gu_h == 0 || dn_h == 0 {
-                all_mtl = false
-            }
-        }
+        let all_mtl = ec.ensure_experts_metal_batch(fd, ip, sc.sel_ids, mut sc.moe_gu_handles, mut sc.moe_dn_handles)?
+        let t_s5 = std.perf.now_ns()
+        sc.prof_ns[3] = sc.prof_ns[3] + (t_s5 - t_s4)
         if all_mtl {
             fused_done = metal_moe_layer(
                 desc.gate_up_ty,
                 desc.down_ty,
                 sc.moe_gu_handles,
                 sc.moe_dn_handles,
-                sc.sel_w,
+                sc.moe_gu_scales,
+                sc.moe_eff_w,
                 sc.ffn_normed,
                 mut sc.moe_accum,
                 n_ff,
@@ -545,6 +673,8 @@ fn run_layer(
                 cfg.situ_beta,
                 cfg.situ_linear_beta,
             )
+            let t_s6 = std.perf.now_ns()
+            sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_s5)
         }
     }
     if !fused_done {
@@ -553,7 +683,8 @@ fn run_layer(
         }
         for k in 0..cfg.n_expert_used {
             let eid = sc.sel_ids[k]
-            let wt = sc.sel_w[k]
+            let gu_sc = sc.moe_gu_scales[k]
+            let wt = sc.moe_eff_w[k]
             let slab_idx = ec.ensure_expert(fd, ip, eid)?
             let gu_bytes = ec.slabs[slab_idx].gate_up_bytes
             let dn_bytes = ec.slabs[slab_idx].down_bytes
@@ -561,7 +692,7 @@ fn run_layer(
             let dn_mtl = ec.slabs[slab_idx].down_mtl
             dispatch_matvec_h(backend, desc.gate_up_ty, gu_mtl, gu_bytes, 0, 2 * n_ff, d, sc.ffn_normed, mut sc.exp_gate_up)
             for j in 0..n_ff {
-                sc.exp_act[j] = situ_pair(sc.exp_gate_up[j], sc.exp_gate_up[n_ff + j], cfg.situ_beta, cfg.situ_linear_beta)
+                sc.exp_act[j] = situ_pair(sc.exp_gate_up[j] * gu_sc, sc.exp_gate_up[n_ff + j] * gu_sc, cfg.situ_beta, cfg.situ_linear_beta)
             }
             dispatch_matvec_h(backend, desc.down_ty, dn_mtl, dn_bytes, 0, d, n_ff, sc.exp_act, mut sc.exp_down)
             for j in 0..d {
@@ -572,7 +703,11 @@ fn run_layer(
 
     // Post-FFN short-conv + residual add
     let fp_off = kv.conv_offset(il, 2 * n_kv + d)
-    causal_short_conv_step(sc.moe_accum, l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+    if use_accel {
+        MetalHost.accel_short_conv(sc.moe_accum, l.ffn_post_conv, mut kv.conv_state, fp_off, empty_f32, n_conv, 0, mut sc.ffn_post)
+    } else {
+        causal_short_conv_step(sc.moe_accum, l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+    }
     for i in 0..d {
         sc.cur[i] = sc.ffn_inp[i] + sc.ffn_post[i]
     }
@@ -596,10 +731,14 @@ pub fn forward_token_opt(
     let d = cfg.n_embd
     let eps = cfg.rms_norm_eps
 
-    // Token embedding + RMSNorm
-    let emb_rb = ggml_row_bytes(model.tok_embd.ty, d)
-    load_row_typed(model.tok_embd.ty, model.tok_embd.data, token_id * emb_rb, d, mut sc.ctrl_tmp)
-    rms_norm(sc.ctrl_tmp, model.tok_norm, eps, mut sc.cur)
+    // Token embedding (streamed row-by-row from disk — saves ~492 MB RAM!) + RMSNorm
+    let emb_row_raw = std.sys.Fs.read_exact_at(fd, model.tok_embd_abs_off + token_id * model.tok_embd_row_bytes, model.tok_embd_row_bytes)?
+    load_row_typed(model.tok_embd_ty, emb_row_raw, 0, d, mut sc.ctrl_tmp)
+    if model.backend == BackendKind.Metal {
+        MetalHost.accel_rms_norm(sc.ctrl_tmp, model.tok_norm, mut sc.cur, eps)
+    } else {
+        rms_norm(sc.ctrl_tmp, model.tok_norm, eps, mut sc.cur)
+    }
 
     let tau = log_scale_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
     let n_blocks: u64 = 0
@@ -639,18 +778,31 @@ pub fn forward_token_opt(
             for ip in start..end {
                 let il = cfg.core_slot(pass, ip)
                 if pass > 0 {
-                    attn_res_mix(
-                        sc.prev_bank[0..(prev_bank_nb * d)],
-                        prev_bank_nb,
-                        sc.prev_out,
-                        d,
-                        model.layers[ip].loop_w.msg_query,
-                        4,
-                        eps,
-                        mut sc.norm_scratch,
-                        mut sc.score_scratch,
-                        mut sc.msg_out,
-                    )
+                    if model.backend == BackendKind.Metal {
+                        MetalHost.accel_attn_res_mix(
+                            sc.prev_bank[0..(prev_bank_nb * d)],
+                            sc.prev_out,
+                            model.layers[ip].loop_w.msg_query,
+                            mut sc.msg_out,
+                            prev_bank_nb,
+                            d,
+                            4,
+                            eps,
+                        )
+                    } else {
+                        attn_res_mix(
+                            sc.prev_bank[0..(prev_bank_nb * d)],
+                            prev_bank_nb,
+                            sc.prev_out,
+                            d,
+                            model.layers[ip].loop_w.msg_query,
+                            4,
+                            eps,
+                            mut sc.norm_scratch,
+                            mut sc.score_scratch,
+                            mut sc.msg_out,
+                        )
+                    }
                 }
                 n_blocks = run_layer(model, il, ip, pos, tau, n_blocks, pass > 0, fd, mut ec, mut kv, mut sc)?
             }
@@ -671,20 +823,26 @@ pub fn forward_token_opt(
     }
 
     // Output AttnRes mix + RMSNorm + lm_head + softcap
-    attn_res_mix(
-        sc.blocks[0..(n_blocks * d)],
-        n_blocks,
-        sc.cur,
-        d,
-        model.output_res_query,
-        1,
-        eps,
-        mut sc.norm_scratch,
-        mut sc.score_scratch,
-        mut sc.mix_out,
-    )
-    rms_norm(sc.mix_out[0..d], model.output_norm, eps, mut sc.cur)
-    dispatch_matvec_h(model.backend, model.output.ty, model.output.mtl_handle, model.output.data, 0, cfg.vocab_size_padded, d, sc.cur, mut sc.logits)
+    let t_lm0 = std.perf.now_ns()
+    if model.backend == BackendKind.Metal {
+        MetalHost.accel_attn_res_mix(sc.blocks[0..(n_blocks * d)], sc.cur, model.output_res_query, mut sc.mix_out, n_blocks, d, 1, eps)
+        MetalHost.accel_rms_norm(sc.mix_out[0..d], model.output_norm, mut sc.cur, eps)
+    } else {
+        attn_res_mix(
+            sc.blocks[0..(n_blocks * d)],
+            n_blocks,
+            sc.cur,
+            d,
+            model.output_res_query,
+            1,
+            eps,
+            mut sc.norm_scratch,
+            mut sc.score_scratch,
+            mut sc.mix_out,
+        )
+        rms_norm(sc.mix_out[0..d], model.output_norm, eps, mut sc.cur)
+    }
+    dispatch_qmat(model.backend, model.output, sc.cur, mut sc.logits)
 
     if cfg.final_logit_softcap > 0.0 {
         let cap = cfg.final_logit_softcap
@@ -693,6 +851,7 @@ pub fn forward_token_opt(
             sc.logits[i] = cap * tanh_f32(sc.logits[i] * inv)
         }
     }
+    sc.prof_ns[5] = sc.prof_ns[5] + (std.perf.now_ns() - t_lm0)
 }
 
 pub fn forward_token(

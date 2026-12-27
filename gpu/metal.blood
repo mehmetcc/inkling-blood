@@ -2,10 +2,20 @@ namespace inkling
 
 extern service MetalHost {
     fn init() -> i32 = "inkling_metal_init"
+    fn recommended_max_bytes() -> u64 = "inkling_metal_recommended_max_bytes"
     fn live_count() -> u64 = "inkling_metal_live_count"
     fn live_bytes() -> u64 = "inkling_metal_live_bytes"
     fn register_buf(data: [u8]) -> u64 = "inkling_metal_register_buf"
+    fn alloc_buf(n_bytes: u64) -> u64 = "inkling_metal_alloc_buf"
     fn release_buf(handle: u64) = "inkling_metal_release_buf"
+    fn open_nocache(path: [u8]) -> i32 = "inkling_metal_open_nocache"
+    fn close_fd(fd: i32) = "inkling_metal_close_fd"
+    fn pread_batch(
+        fd: i32,
+        handles: [u64],
+        offsets: [u64],
+        lengths: [u64],
+    ) -> i32 = "inkling_metal_pread_batch"
     fn gemv(
         ggml_ty: u32,
         w_data: [u8],
@@ -22,6 +32,15 @@ extern service MetalHost {
         n_rows: u32,
         n_cols: u32,
     ) -> i32 = "inkling_metal_gemv_buf"
+    fn gemm_buf(
+        ggml_ty: u32,
+        w_handle: u64,
+        x_data: [f32],
+        mut out_data: [f32],
+        n_rows: u32,
+        n_cols: u32,
+        n_tokens: u32,
+    ) -> i32 = "inkling_metal_gemm_buf"
     fn gemv_batch(
         tys: [u32],
         handles: [u64],
@@ -32,11 +51,23 @@ extern service MetalHost {
         n_cols: u32,
         total_out: u32,
     ) -> i32 = "inkling_metal_gemv_batch"
+    fn gemv_batch_mx(
+        tys: [u32],
+        handles: [u64],
+        rows: [u32],
+        offs: [u32],
+        x_offs: [u32],
+        x_data: [f32],
+        mut out_data: [f32],
+        n_cols: u32,
+        total_out: u32,
+    ) -> i32 = "inkling_metal_gemv_batch_mx"
     fn moe_layer(
         gu_ty: u32,
         dn_ty: u32,
         gu_handles: [u64],
         dn_handles: [u64],
+        gu_scales: [f32],
         weights: [f32],
         x_data: [f32],
         mut out_data: [f32],
@@ -45,7 +76,86 @@ extern service MetalHost {
         situ_beta: f32,
         situ_linear_beta: f32,
     ) -> i32 = "inkling_metal_moe_layer"
+    fn moe_prefill_batch(
+        gu_ty: u32,
+        dn_ty: u32,
+        gu_handles: [u64],
+        dn_handles: [u64],
+        tok_counts: [u32],
+        tok_offs: [u32],
+        gu_scales: [f32],
+        x_packed: [f32],
+        mut out_packed: [f32],
+        total_tok: u32,
+        n_ff: u32,
+        d: u32,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+    ) -> i32 = "inkling_metal_moe_prefill_batch"
     fn concurrent_selfcheck() -> i32 = "inkling_metal_concurrent_selfcheck"
+    // Apple Silicon Accelerate (AMX / vDSP) & System Health Telemetry
+    fn sys_phys_footprint() -> u64 = "inkling_sys_phys_footprint"
+    fn sys_total_ram() -> u64 = "inkling_sys_total_ram"
+    fn sys_available_ram() -> u64 = "inkling_sys_available_ram"
+    fn accel_sgemv(
+        w_data: [f32],
+        x_data: [f32],
+        mut out_data: [f32],
+        n_rows: u64,
+        n_cols: u64,
+    ) = "inkling_accel_sgemv"
+    fn accel_rms_norm(
+        x_data: [f32],
+        gamma_data: [f32],
+        mut out_data: [f32],
+        eps: f32,
+    ) = "inkling_accel_rms_norm"
+    fn accel_loop_control(
+        cur_data: [f32],
+        msg_data: [f32],
+        dn_data: [f32],
+        gn_data: [f32],
+        fg_data: [f32],
+        mut out_data: [f32],
+        n_embd: u64,
+        rank: u64,
+        eps: f32,
+    ) = "inkling_accel_loop_control"
+    fn accel_attn_res_mix(
+        blocks_data: [f32],
+        cur_data: [f32],
+        queries_data: [f32],
+        mut out_data: [f32],
+        n_blocks: u64,
+        n_embd: u64,
+        n_queries: u64,
+        eps: f32,
+    ) = "inkling_accel_attn_res_mix"
+    fn accel_rel_pos_attn(
+        q_data: [f32],
+        r_data: [f32],
+        rb_data: [f32],
+        kh_data: [f32],
+        vh_data: [f32],
+        mut out_data: [f32],
+        n_rel: u64,
+        n_extent: u64,
+        sink_t: f32,
+        head_dim: u64,
+        pos_q: u64,
+        k_start: u64,
+        k_end: u64,
+    ) = "inkling_accel_rel_pos_attn"
+    fn accel_short_conv(
+        cur_data: [f32],
+        w_data: [f32],
+        mut hist_data: [f32],
+        hist_off: u64,
+        dyn_data: [f32],
+        n_conv: u64,
+        n_heads: u64,
+        mut out_data: [f32],
+    ) = "inkling_accel_short_conv"
 }
 
 fn metal_ty_code(ty: GgmlType) -> Option<u32> {
@@ -73,6 +183,26 @@ pub fn metal_available() -> bool needs { MetalHost } {
     MetalHost.init() == 1
 }
 
+/// Metal GPU's recommended maximum working set size in bytes (e.g. ~10.67 GB on 16 GB M3).
+pub fn metal_recommended_max_bytes() -> u64 needs { MetalHost } {
+    MetalHost.recommended_max_bytes()
+}
+
+/// Exact process physical memory footprint in bytes (matches macOS Activity Monitor).
+pub fn sys_phys_footprint() -> u64 needs { MetalHost } {
+    MetalHost.sys_phys_footprint()
+}
+
+/// Total physical unified memory installed on this host in bytes.
+pub fn sys_total_ram() -> u64 needs { MetalHost } {
+    MetalHost.sys_total_ram()
+}
+
+/// Conservative swap-free available RAM right now in bytes (via Mach HOST_VM_INFO64).
+pub fn sys_available_ram() -> u64 needs { MetalHost } {
+    MetalHost.sys_available_ram()
+}
+
 /// Current number of live persistent Metal buffers registered in this process.
 pub fn metal_live_count() -> u64 needs { MetalHost } {
     MetalHost.live_count()
@@ -86,6 +216,32 @@ pub fn metal_live_bytes() -> u64 needs { MetalHost } {
 /// Run the 4-thread overlapping Metal GEMV hardware concurrency check.
 pub fn metal_concurrent_selfcheck() -> bool needs { MetalHost } {
     MetalHost.concurrent_selfcheck() == 1
+}
+
+/// Open a file descriptor with `F_NOCACHE` enabled for zero-bloat SSD streaming.
+fn metal_open_nocache(path: str) -> i32 needs { MetalHost } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(path.len())
+    for i in 0..path.len() {
+        raw.push(path.byte(i))
+    }
+    MetalHost.open_nocache(raw)
+}
+
+/// Close a raw descriptor previously opened via `metal_open_nocache`.
+fn metal_close_fd(fd: i32) needs { MetalHost } {
+    MetalHost.close_fd(fd)
+}
+
+/// Allocate an empty unified-memory `MTLBuffer` of `n_bytes` (for zero-copy pread).
+fn metal_alloc_buffer(n_bytes: u64) -> u64 needs { MetalHost } {
+    if n_bytes == 0 { return 0 }
+    MetalHost.alloc_buf(n_bytes)
+}
+
+/// Parallel zero-copy `pread` directly into registered unified-memory `MTLBuffer`s.
+fn metal_pread_batch(fd: i32, handles: [u64], offsets: [u64], lengths: [u64]) -> bool needs { MetalHost } {
+    if fd < 0 || handles.len() == 0 { return false }
+    MetalHost.pread_batch(fd, handles, offsets, lengths) == 1
 }
 
 /// Upload a weight matrix into a persistent unified-memory `MTLBuffer`.
@@ -112,6 +268,14 @@ pub fn metal_matvec_handle(ty: GgmlType, w_handle: u64, n_rows: u64, n_cols: u64
     MetalHost.gemv_buf(ty_code, w_handle, x, mut out, n_rows.to_u32(), n_cols.to_u32()) == 1
 }
 
+/// Dispatch batched multi-token GEMM against a persistent `MTLBuffer` handle.
+pub fn metal_matmul_handle(ty: GgmlType, w_handle: u64, n_rows: u64, n_cols: u64, n_tokens: u64, x: [f32], mut out: [f32]) -> bool needs { MetalHost } {
+    if w_handle == 0 || n_tokens == 0 { return false }
+    let .Some(ty_code) = metal_ty_code(ty) else { return false }
+    if (n_cols % ggml_block_size(ty)) != 0 { return false }
+    MetalHost.gemm_buf(ty_code, w_handle, x, mut out, n_rows.to_u32(), n_cols.to_u32(), n_tokens.to_u32()) == 1
+}
+
 /// Dispatch multiple persistent-handle GEMVs sharing input `x` in ONE Metal command buffer.
 pub fn metal_matvec_batch(
     tys: [u32],
@@ -126,13 +290,29 @@ pub fn metal_matvec_batch(
     MetalHost.gemv_batch(tys, handles, rows, offs, x, mut out, n_cols.to_u32(), total_out.to_u32()) == 1
 }
 
+/// Dispatch up to 8 concurrent persistent-handle GEMVs with independent input slices in ONE command buffer!
+pub fn metal_matvec_batch_mx(
+    tys: [u32],
+    handles: [u64],
+    rows: [u32],
+    offs: [u32],
+    x_offs: [u32],
+    x: [f32],
+    mut out: [f32],
+    n_cols: u64,
+    total_out: u64,
+) -> bool needs { MetalHost } {
+    MetalHost.gemv_batch_mx(tys, handles, rows, offs, x_offs, x, mut out, n_cols.to_u32(), total_out.to_u32()) == 1
+}
+
 /// Dispatch ALL `k` active MoE experts (`gate_up -> SiTU -> down -> weighted_accum`)
-/// in a SINGLE Metal command buffer with ONE GPU wait!
+/// in a SINGLE concurrent 4-wave Metal command buffer with ONE GPU wait!
 pub fn metal_moe_layer(
     gu_ty: GgmlType,
     dn_ty: GgmlType,
     gu_handles: [u64],
     dn_handles: [u64],
+    gu_scales: [f32],
     weights: [f32],
     x: [f32],
     mut out: [f32],
@@ -151,9 +331,51 @@ pub fn metal_moe_layer(
         dn_code,
         gu_handles,
         dn_handles,
+        gu_scales,
         weights,
         x,
         mut out,
+        n_ff.to_u32(),
+        d.to_u32(),
+        situ_beta,
+        situ_linear_beta,
+    ) == 1
+}
+
+/// Dispatch up to 16 active experts (`gate_up -> SiTU -> down`) for variable token counts
+/// in ONE concurrent Metal command buffer for ultra-fast grouped-expert prefill!
+pub fn metal_moe_prefill_batch(
+    gu_ty: GgmlType,
+    dn_ty: GgmlType,
+    gu_handles: [u64],
+    dn_handles: [u64],
+    tok_counts: [u32],
+    tok_offs: [u32],
+    gu_scales: [f32],
+    x_packed: [f32],
+    mut out_packed: [f32],
+    total_tok: u64,
+    n_ff: u64,
+    d: u64,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) -> bool needs { MetalHost } {
+    let .Some(gu_code) = metal_ty_code(gu_ty) else { return false }
+    let .Some(dn_code) = metal_ty_code(dn_ty) else { return false }
+    if (d % ggml_block_size(gu_ty)) != 0 || (n_ff % ggml_block_size(dn_ty)) != 0 {
+        return false
+    }
+    MetalHost.moe_prefill_batch(
+        gu_code,
+        dn_code,
+        gu_handles,
+        dn_handles,
+        tok_counts,
+        tok_offs,
+        gu_scales,
+        x_packed,
+        mut out_packed,
+        total_tok.to_u32(),
         n_ff.to_u32(),
         d.to_u32(),
         situ_beta,

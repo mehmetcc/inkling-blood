@@ -108,3 +108,28 @@ test "prompt ids match independent tiktoken fixture" {
         assert tok.encode("it's!!é1234") == inkling
     }
 }
+
+test "streaming utf8 token boundaries and chat template formatting" {
+    provide { TokenizerHost } {
+        let (b2s, _s2b) = build_byte_tables()
+        // 'é' is [0xC3, 0xA9] split across two consecutive tokens
+        let toks: Vec<str> = [
+            "hi",
+            b2s[0xC3].clone(),
+            b2s[0xA9].clone(),
+            "<|im_start|>",
+            "<|im_end|>",
+        ]
+        let tok = make_bpe_test_tokenizer(toks, [])
+        let pending: Vec<u8> = []
+        assert tok.stream_push(0, mut pending) == "hi"
+        // Leading byte of 2-byte UTF-8 waits for continuation byte
+        assert tok.stream_push(1, mut pending) == ""
+        assert tok.stream_push(2, mut pending) == "é"
+        assert stream_flush(mut pending) == ""
+        assert tok.is_stop_token(4)
+        assert !tok.is_stop_token(0)
+        let chat = tok.format_chat_prompt("Be concise.", "Hi")
+        assert chat == "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    }
+}

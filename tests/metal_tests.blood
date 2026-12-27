@@ -218,6 +218,7 @@ test "metal fused moe layer matches cpu with zero leaks" {
         let top_k: u64 = 4
         let x = make_f32_vec(d, 0.31)
         let ws: Vec<f32> = [0.4, 0.3, 0.2, 0.1]
+        let gu_scales: Vec<f32> = [0.75, 1.25, 0.5, 1.5]
 
         let gu_raws: Vec<Vec<u8>> = []
         let dn_raws: Vec<Vec<u8>> = []
@@ -239,8 +240,9 @@ test "metal fused moe layer matches cpu with zero leaks" {
         let dn_tmp = zeros_f32(d)
         for k in 0..top_k {
             matvec_typed(GgmlType.NVFP4, gu_raws[k], 0, 2 * n_ff, d, x, mut gu_tmp)
+            let gs = gu_scales[k]
             for j in 0..n_ff {
-                act_tmp[j] = situ_pair(gu_tmp[j], gu_tmp[n_ff + j], 4.0, 25.0)
+                act_tmp[j] = situ_pair(gu_tmp[j] * gs, gu_tmp[n_ff + j] * gs, 4.0, 25.0)
             }
             matvec_typed(GgmlType.NVFP4, dn_raws[k], 0, d, n_ff, act_tmp, mut dn_tmp)
             for j in 0..d {
@@ -248,9 +250,9 @@ test "metal fused moe layer matches cpu with zero leaks" {
             }
         }
 
-        // Fused single-command-buffer Metal MoE layer
+        // Fused single-command-buffer Metal MoE layer (with non-trivial NVFP4 gu_scales!)
         let out_gpu = zeros_f32(d)
-        assert metal_moe_layer(GgmlType.NVFP4, GgmlType.NVFP4, gu_hs, dn_hs, ws, x, mut out_gpu, n_ff, d, 4.0, 25.0)
+        assert metal_moe_layer(GgmlType.NVFP4, GgmlType.NVFP4, gu_hs, dn_hs, gu_scales, ws, x, mut out_gpu, n_ff, d, 4.0, 25.0)
 
         for k in 0..top_k {
             metal_release_buffer(gu_hs[k])
@@ -456,6 +458,7 @@ fn run_metal_nvfp4_e2e() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fa
     // Strict streaming cap of 4 slabs (enough for top_k=2 fused GPU MoE, still forces evictions!)
     let one_slab = m_mtl.expert_descs[0].gate_up_stride_bytes + m_mtl.expert_descs[0].down_stride_bytes
     let ec2 = expert_cache_new_with_metal(m_mtl.expert_descs, one_slab * 4, true)
+    ec2.attach_nocache_file(path)
     let kv2 = kv_cache_new(m_mtl.cfg, 64, KvQuantMode.Q8_0)
     let sc2 = scratch_new(m_mtl.cfg, 64)
 
@@ -482,6 +485,89 @@ test "e2e inkling2_loop nvfp4 fused metal moe with eviction matches cpu" {
     provide { std.sys.Host, MetalHost } {
         let ok = try {
             run_metal_nvfp4_e2e()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "metal multi-token gemm matches gemv and system health telemetry works" {
+    provide { MetalHost } {
+        if !metal_available() {
+            assert true
+            return
+        }
+        assert metal_recommended_max_bytes() > 0
+        assert sys_total_ram() > 0
+        assert sys_phys_footprint() > 0
+
+        let n_rows: u64 = 16
+        let n_cols: u64 = 64
+        let n_tok: u64 = 4
+        let w = expert_bytes_seeded(n_rows, n_cols, 1, 2.5, 0.2, GgmlType.NVFP4)
+        let h = metal_register_matrix(GgmlType.NVFP4, w, n_cols)
+        defer { metal_release_buffer(h) }
+        let x_all = make_f32_vec(n_tok * n_cols, 0.7)
+        let out_gemm = zeros_f32(n_tok * n_rows)
+        assert metal_matmul_handle(GgmlType.NVFP4, h, n_rows, n_cols, n_tok, x_all, mut out_gemm)
+        let out_one = zeros_f32(n_rows)
+        for t in 0..n_tok {
+            matvec_typed(GgmlType.NVFP4, w, 0, n_rows, n_cols, x_all[(t * n_cols)..((t + 1) * n_cols)], mut out_one)
+            for r in 0..n_rows {
+                assert approx_eq(out_one[r], out_gemm[t * n_rows + r], 0.02)
+            }
+        }
+    }
+}
+
+fn run_batched_prefill_matches_seq() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    if !metal_available() {
+        return true
+    }
+    let tmp = std.r#test.TempDir.with_prefix("inkling_bprefill_")?
+    defer { close_tempdir_quiet(move tmp) }
+    let path = tmp.join("bp.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.NVFP4)?
+
+    let m = load_inkling_model(path, BackendKind.Metal)?
+    defer { m.release_metal() }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let prompt: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let ec1 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    defer { ec1.release_metal() }
+    let kv1 = kv_cache_new(m.cfg, 64, KvQuantMode.Q8_0)
+    let sc1 = scratch_new(m.cfg, 64)
+    for i in 0..prompt.len() {
+        forward_token_opt(m, prompt[i], i, (i + 1) == prompt.len(), fd, mut ec1, mut kv1, mut sc1)?
+    }
+
+    let ec2 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    ec2.attach_nocache_file(path)
+    defer { ec2.release_metal() }
+    let kv2 = kv_cache_new(m.cfg, 64, KvQuantMode.Q8_0)
+    let sc2 = scratch_new(m.cfg, 64)
+    forward_prefill_batch(m, prompt, fd, mut ec2, mut kv2, mut sc2)?
+
+    // Also verify next decoded token after batched prefill matches sequential prefill!
+    forward_token(m, 3, prompt.len(), fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m, 3, prompt.len(), fd, mut ec2, mut kv2, mut sc2)?
+
+    let max_d: f32 = 0.0
+    for i in 0..m.cfg.vocab_size_unpadded {
+        let diff = std.f32.abs(sc1.logits[i] - sc2.logits[i])
+        if diff > max_d { max_d = diff }
+    }
+    max_d < 0.02
+}
+
+test "e2e batched grouped-expert prefill matches sequential prefill" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_batched_prefill_matches_seq()?
         } catch {
             std.sys.IoError { .. } => false,
             GgufError { .. } => false,

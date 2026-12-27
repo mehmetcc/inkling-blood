@@ -224,6 +224,17 @@ fn read_meta_val(mut c: StreamCursor, ty: u32, key: str) -> MetaVal needs { std.
                     arr.push(cursor_read_string(mut c)?)
                 }
                 MetaVal.StrArr(move arr)
+            } else if (elem_ty == GGUF_TYPE_UINT32 || elem_ty == GGUF_TYPE_INT32 || elem_ty == GGUF_TYPE_UINT64 || elem_ty == GGUF_TYPE_INT64) && count > 0 && count <= 256 {
+                // Uniform per-layer int/uint arrays (e.g. attention.head_count, head_count_kv)
+                let is_64 = elem_ty == GGUF_TYPE_UINT64 || elem_ty == GGUF_TYPE_INT64
+                let first: u64 = if is_64 {
+                    cursor_read_u64(mut c)?
+                } else {
+                    cursor_read_u32(mut c)?.to_u64()
+                }
+                let elem_sz: u64 = if is_64 { 8 } else { 4 }
+                cursor_skip(mut c, (count - 1) * elem_sz)?
+                MetaVal.U64(first)
             } else {
                 // Skip unneeded arrays (e.g. token types/scores) without allocating
                 for _i in 0..count {
