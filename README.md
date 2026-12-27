@@ -62,7 +62,7 @@ Matches `thinkingmachines/Inkling-2-Mini` and `ggml-org/llama.cpp`'s `src/models
 - **macOS 15+ arm64** for the Metal compute bridge (other platforms automatically fall back to the pure-Blood CPU kernels)
 
 ```bash
-# Run all 39 unit & end-to-end tests (includes all 14 Metal GPU kernels, fused MoE & batched prefill equivalence)
+# Run all 42 unit & end-to-end tests (includes all 14 Metal GPU kernels, fused MoE, batched prefill & KV prefix snapshot equivalence)
 blood test --engine native
 
 # Check, lint, and build the release binary
@@ -141,6 +141,7 @@ The model path is optional on `inkling run`. If the file is not present locally,
 | `--prompt TEXT` | `"hello"` | Input prompt |
 | `--chat` | off | Wrap prompt in the checkpoint's native chat template (official Inkling 2 `<|message_user|>` / `<|message_model|>` or ChatML) |
 | `--system TEXT` | `""` | Optional system prompt (implies `--chat`) |
+| `--effort LEVEL` | `none` (`0`) | Thinking effort level (`none`, `minimal`, `low`, `medium`, `high`, or `0..0.99`; implies `--chat`) |
 | `--no-stream` | off | Buffer output instead of live UTF-8 token streaming |
 | `--profile` | off | Print per-stage millisecond breakdown (`ctrl_norm`, `attn_proj`, `attn_core`, `moe_io`, `moe_gpu`, `lm_head`) |
 | `--max-tokens N` | `32` | Maximum tokens to generate |
@@ -151,7 +152,49 @@ The model path is optional on `inkling run`. If the file is not present locally,
 | `--temp F` | `0.0` | Sampling temperature (`0.0` = greedy argmax) |
 | `--seed N` | `42` | Deterministic PRNG seed for sampling |
 
-### 6. Real-Checkpoint Benchmark vs. `llama.cpp` (Apple M3 16 GB)
+### 6. Run the Persistent Local Daemon (`inkling serve`)
+Keep the Metal expert cache warm in RAM and expose an **OpenAI-compatible HTTP + SSE streaming API** (`http://127.0.0.1:8080`) for coding agents, planners, or scripts:
+
+```bash
+./inkling serve models/Inkling-2-Mini-UD-IQ4_XS.gguf \
+  --no-download \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --kv q4 \
+  --ctx 8192 \
+  --effort none \
+  --idle-timeout 600
+```
+
+Features built into `inkling serve`:
+- **OpenAI-compatible endpoints**: `POST /v1/chat/completions` (`stream: true` SSE & `stream: false` JSON, `messages`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `reasoning_effort` returning separate `reasoning_content` + `content`), `GET /v1/models`, `GET /health`.
+- **Exact KV + short-conv prefix caching**: Leading `system` messages + effort header are snapshotted once and restored bit-accurately on every subsequent request with the same system prompt (`timings.prefix_cached: true` — cuts prefill latency by **>2×**).
+- **Warm LFU-LRU Metal expert cache**: Hot loop-core and common MoE experts stay resident across requests instead of reloading from SSD on every call.
+- **System-health `--idle-timeout`**: Automatically unloads the model and releases every `MTLBuffer` (`metal_live_bufs = 0`) after `N` seconds idle (default `600s`; `0` = keep loaded), and transparently reloads on the next incoming request. `SIGINT`/`SIGTERM` also release all Metal buffers cleanly.
+
+Example request:
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "inkling-2-mini",
+    "messages": [
+      {"role": "system", "content": "Output only the requested code."},
+      {"role": "user", "content": "Write a Python one-liner to invert a dict d."}
+    ],
+    "max_tokens": 64,
+    "temperature": 0,
+    "reasoning_effort": "none",
+    "stream": false
+  }'
+```
+
+Check daemon status & live RAM health:
+```bash
+curl -s http://127.0.0.1:8080/health
+```
+
+### 7. Real-Checkpoint Benchmark vs. `llama.cpp` (Apple M3 16 GB)
 
 Head-to-head on **Apple M3 (8 CPU / 10 GPU cores, 16 GB unified memory)** running the exact same **14.65 GB `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf`** (`--ctx 4096`, greedy `--temp 0.0`):
 
@@ -200,8 +243,9 @@ Safe daily-driver baseline for a 16 GB Apple M3:
 | File | Responsibility |
 |---|---|
 | `package.blood` | Package manifest and macOS Objective-C/Metal FFI link config |
-| `main.blood` | Thin CLI entrypoint (`download`, `inspect`, `budget`, `run`, `selftest`, `bench`) |
-| `cli/commands.blood` | Command handlers (`cmd_inspect`, `run_inference`, `cmd_bench`, `cmd_selftest`) |
+| `main.blood` | Thin CLI entrypoint (`download`, `inspect`, `budget`, `run`, `serve`, `selftest`, `bench`) |
+| `cli/commands.blood` | Command handlers (`cmd_inspect`, `run_inference`, `cmd_bench`, `cmd_selftest`, shared RAM guardian) |
+| `cli/serve.blood` | Persistent OpenAI-compatible HTTP/SSE daemon (`inkling serve`), JSON parser/writer, prefix KV cache reuse, idle auto-unload |
 | `cli/download.blood` | Resumable Hugging Face GGUF downloader (`curl -C -` + atomic rename) |
 | `format/gguf_reader.blood` | Symlink-safe (`stat_fd`) streaming GGUF v3 index reader & `inkling2_loop` config parser |
 | `format/gguf_writer.blood` | GGUF v3 writer and synthetic `inkling2_loop` fixture generator (for tests & `selftest`) |
@@ -212,7 +256,7 @@ Safe daily-driver baseline for a 16 GB Apple M3:
 | `engine/config.blood` | `InklingConfig`, `LoopConfig`, `KvQuantMode`, and architectural invariants |
 | `engine/budget.blood` | `MemoryBudget`, `scratch_budget_bytes`, and actual-GGUF budget planner |
 | `engine/ops.blood` | `RMSNorm`, `L2` clip, `SiTU`, `log_scale_tau`, causal short conv, block AttnRes, loop controller, rel-pos sink attention |
-| `engine/kv_cache.blood` | Hybrid SWA ring-buffer + 64-token paged full-attention KV cache and short-conv history |
+| `engine/kv_cache.blood` | Hybrid SWA ring-buffer + 64-token paged full-attention KV cache, short-conv history, and exact prefix snapshot/restore |
 | `engine/expert_cache.blood` | Disk-backed MoE expert LRU cache with strict byte cap, single-copy Metal handles, loop-core & batch eviction protection |
 | `engine/weights.blood` | `QuantMatrix`, `LayerWeights`, `InklingModel`, axis/superblock validation, and `errdefer` Metal cleanup |
 | `engine/forward.blood` | `ScratchBuffers`, 6–8 matrix concurrent attention batch, fused GPU MoE dispatch, AMX ops, stage profiler |
@@ -223,9 +267,10 @@ Safe daily-driver baseline for a 16 GB Apple M3:
 | `csrc/kernels_msl.h` | Standalone 128B-coalesced MSL shaders (14 GEMV/GEMM formats, `NR=2` `Q8_0`/`NVFP4`, fused SiTU + accum) |
 | `csrc/metal_bridge.m` | ObjC Metal device, handle table, `F_NOCACHE` parallel `pread`, concurrent multi-x batch & fused MoE/prefill encoders |
 | `csrc/ops_accel.m` | Apple Silicon AMX (`cblas_sgemv`) / `vDSP` / `vecLib` kernels + `task_vm_info.phys_footprint` & `HOST_VM_INFO64` |
+| `csrc/http_server.m` | POSIX TCP HTTP/1.1 + SSE server bridge (`poll` idle ticks, `SIGPIPE`-safe, clean `SIGINT`/`SIGTERM` shutdown) |
 | `csrc/pretokenizer.m` | Zero-substring-alloc Foundation Unicode BPE pre-tokenizer (GPT-2 & o200k) |
 | `scripts/download-model.sh` | Standalone resumable Hugging Face GGUF downloader |
-| `tests/*_tests.blood` | 39 native unit, tokenizer, cache, batched prefill, E2E, and M3 Metal GPU equivalence/concurrency/leak tests |
+| `tests/*_tests.blood` | 42 native unit, tokenizer, HTTP/JSON, cache, batched prefill, prefix snapshot, E2E, and M3 Metal GPU equivalence/concurrency/leak tests |
 
 ---
 

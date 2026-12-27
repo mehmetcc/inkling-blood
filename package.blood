@@ -32,9 +32,14 @@ Package {
             "inkling_accel_attn_res_mix",
             "inkling_accel_rel_pos_attn",
             "inkling_accel_short_conv",
+            "inkling_http_listen",
+            "inkling_http_accept_poll",
+            "inkling_http_read_req",
+            "inkling_http_write_all",
+            "inkling_http_close",
         ]
         macos: Link {
-            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m", "csrc/ops_accel.m"]
+            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m", "csrc/ops_accel.m", "csrc/http_server.m"]
             c_flags: ["-fobjc-arc", "-O3", "-DACCELERATE_NEW_LAPACK=1"]
             frameworks: ["Metal", "Foundation", "Accelerate"]
         }

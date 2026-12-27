@@ -156,6 +156,12 @@ extern service MetalHost {
         n_heads: u64,
         mut out_data: [f32],
     ) = "inkling_accel_short_conv"
+    // POSIX TCP HTTP/1.1 + SSE daemon socket bridge
+    fn http_listen(host: [u8], port: u32) -> i32 = "inkling_http_listen"
+    fn http_accept_poll(listen_fd: i32, timeout_ms: u32) -> i32 = "inkling_http_accept_poll"
+    fn http_read_req(client_fd: i32, mut out_buf: [u8], mut out_len: [u64]) -> i32 = "inkling_http_read_req"
+    fn http_write_all(client_fd: i32, data: [u8]) -> i32 = "inkling_http_write_all"
+    fn http_close(fd: i32) = "inkling_http_close"
 }
 
 fn metal_ty_code(ty: GgmlType) -> Option<u32> {

@@ -63,11 +63,39 @@ pub struct RunOptions {
     pub stream: bool
     pub chat: bool
     pub system_prompt: str
+    pub effort: str
     pub profile: bool
 }
 
 fn default_run_options() -> RunOptions {
-    RunOptions { stream: false, chat: false, system_prompt: "", profile: false }
+    RunOptions { stream: false, chat: false, system_prompt: "", effort: "0", profile: false }
+}
+
+/// Shared System Health Guardian budget calculation used by both `inkling run` and `inkling serve`.
+fn compute_guardian_cache_bytes(
+    model: InklingModel,
+    kv: KvCache,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    use_metal: bool,
+) -> (u64, u64, u64) needs { MetalHost } {
+    let rec_max = if use_metal { metal_recommended_max_bytes() } else { 0 }
+    let live_avail = if use_metal { sys_available_ram() } else { 0 }
+    let budget_bytes = if expert_cache_mb > 0 {
+        expert_cache_mb * 1024 * 1024
+    } else if use_metal && rec_max > 0 {
+        let gpu_cap = (rec_max * 78) / 100
+        let floor_cap: u64 = 2048u64 * 1024 * 1024
+        let live_cap = if live_avail > floor_cap { live_avail } else { floor_cap }
+        let safe_ceiling = if live_cap < gpu_cap { live_cap } else { gpu_cap }
+        let scratch_est = scratch_budget_bytes(model.cfg, ctx_len)
+        let fixed_used = model.pinned_bytes + kv.kv_allocated_bytes() + kv.conv_allocated_bytes() + scratch_est
+        let avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
+        if avail < model.streamed_expert_total_bytes { avail } else { model.streamed_expert_total_bytes }
+    } else {
+        model.streamed_expert_total_bytes
+    }
+    (budget_bytes, rec_max, live_avail)
 }
 
 fn run_inference(
@@ -105,27 +133,7 @@ fn run_inference_with_opts(
     let use_metal = backend == BackendKind.Metal
     let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
     let sc = scratch_new(model.cfg, ctx_len)
-
-    // System Health Guardian: when --expert-cache-mb is 0 (auto) on Metal, cap strictly
-    // under BOTH 78% of Apple Silicon's `recommendedMaxWorkingSetSize` AND live
-    // swap-free `sys_available_ram()` (keeping at least 2 GB floor for hot loop-core slabs)
-    // so macOS stays responsive without heavy swap thrashing!
-    let rec_max = if use_metal { metal_recommended_max_bytes() } else { 0 }
-    let live_avail = if use_metal { sys_available_ram() } else { 0 }
-    let budget_bytes = if expert_cache_mb > 0 {
-        expert_cache_mb * 1024 * 1024
-    } else if use_metal && rec_max > 0 {
-        let gpu_cap = (rec_max * 78) / 100
-        let floor_cap: u64 = 2048u64 * 1024 * 1024
-        let live_cap = if live_avail > floor_cap { live_avail } else { floor_cap }
-        let safe_ceiling = if live_cap < gpu_cap { live_cap } else { gpu_cap }
-        let scratch_est = scratch_budget_bytes(model.cfg, ctx_len)
-        let fixed_used = model.pinned_bytes + kv.kv_allocated_bytes() + kv.conv_allocated_bytes() + scratch_est
-        let avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
-        if avail < model.streamed_expert_total_bytes { avail } else { model.streamed_expert_total_bytes }
-    } else {
-        model.streamed_expert_total_bytes
-    }
+    let (budget_bytes, rec_max, live_avail) = compute_guardian_cache_bytes(model, kv, ctx_len, expert_cache_mb, use_metal)
 
     let ec = if use_metal {
         expert_cache_new_with_metal(model.expert_descs, budget_bytes, true)
@@ -142,8 +150,9 @@ fn run_inference_with_opts(
         ec.release_metal()
     }
 
+    let allow_thinking = opts.chat && effort_enables_thinking(opts.effort)
     let eff_prompt = if opts.chat {
-        model.tokenizer.format_chat_prompt(opts.system_prompt, prompt)
+        model.tokenizer.format_chat_prompt_effort(opts.system_prompt, prompt, opts.effort)
     } else {
         prompt.clone()
     }
@@ -171,6 +180,7 @@ fn run_inference_with_opts(
     let rng = sampler_cfg.seed
     let gen_ids: Vec<u64> = []
     let pending_utf8: Vec<u8> = []
+    let in_thinking = false
     let t_gen_start = t_prefill
     for _t in 0..max_tokens {
         if pos >= ctx_len {
@@ -178,14 +188,29 @@ fn run_inference_with_opts(
         }
         let (next_id, next_rng) = sample_logits(sc.logits, model.cfg.vocab_size_unpadded, sampler_cfg, rng)
         rng = next_rng
-        if model.tokenizer.is_stop_token(next_id) {
+        if model.tokenizer.is_stop_token_mode(next_id, allow_thinking) {
             break
         }
         gen_ids.push(next_id)
         if opts.stream {
-            let chunk = model.tokenizer.stream_push(next_id, mut pending_utf8)
-            if chunk.len() > 0 {
-                std.sys.Stdio.write_out(chunk)?
+            let piece = model.tokenizer.piece_str(next_id)
+            if allow_thinking && piece == "<|content_thinking|>" {
+                in_thinking = true
+                std.sys.Stdio.write_out("<think>\n")?
+            } else if allow_thinking && piece == "<|end_message|>" {
+                let tail = stream_flush(mut pending_utf8)
+                if tail.len() > 0 { std.sys.Stdio.write_out(tail)? }
+                if in_thinking {
+                    in_thinking = false
+                    std.sys.Stdio.write_out("\n</think>\n")?
+                }
+            } else if allow_thinking && (piece == "<|message_model|>" || piece == "<|content_text|>") {
+                // Control markers between thinking and final answer
+            } else {
+                let chunk = model.tokenizer.stream_push(next_id, mut pending_utf8)
+                if chunk.len() > 0 {
+                    std.sys.Stdio.write_out(chunk)?
+                }
             }
         }
         forward_token(model, next_id, pos, fd, mut ec, mut kv, mut sc)?

@@ -127,9 +127,76 @@ test "streaming utf8 token boundaries and chat template formatting" {
         assert tok.stream_push(1, mut pending) == ""
         assert tok.stream_push(2, mut pending) == "é"
         assert stream_flush(mut pending) == ""
-        assert tok.is_stop_token(4)
-        assert !tok.is_stop_token(0)
-        let chat = tok.format_chat_prompt("Be concise.", "Hi")
+        assert tok.is_stop_token_mode(4, false)
+        assert !tok.is_stop_token_mode(0, false)
+        let chat = tok.format_chat_prompt_effort("Be concise.", "Hi", "0")
         assert chat == "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    }
+}
+
+test "inkling effort normalization and multi-turn chat prefix split" {
+    provide { TokenizerHost } {
+        assert normalize_effort("none") == "0"
+        assert normalize_effort("minimal") == "0.1"
+        assert normalize_effort("low") == "0.2"
+        assert normalize_effort("medium") == "0.7"
+        assert normalize_effort("high") == "0.9"
+        assert normalize_effort("0.45") == "0.45"
+        assert !effort_enables_thinking("none")
+        assert effort_enables_thinking("low")
+
+        let toks: Vec<str> = [
+            "<|message_system|>",
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ]
+        let tok = make_bpe_test_tokenizer(toks, [])
+        // In non-thinking mode `<|end_message|>` (id 5) stops; in thinking mode it does NOT
+        assert tok.is_stop_token_mode(5, false)
+        assert !tok.is_stop_token_mode(5, true)
+        assert tok.is_stop_token_mode(6, true)
+
+        let msgs: Vec<ChatMessage> = [
+            ChatMessage { role: "system", content: "You are terse." },
+            ChatMessage { role: "user", content: "hi" },
+            ChatMessage { role: "assistant", content: "hey" },
+            ChatMessage { role: "user", content: "2+2?" },
+        ]
+        let (pre0, suf0) = tok.format_chat_split(msgs, "none")
+        assert pre0 == "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+        assert suf0 == "<|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>hey<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>2+2?<|end_message|><|message_model|><|content_text|>"
+
+        let (pre1, suf1) = tok.format_chat_split(msgs, "low")
+        assert pre1.contains("Thinking effort level: 0.2")
+        assert suf1.ends_with("<|message_model|>")
+    }
+}
+
+test "http request and openai chat completion json parser" {
+    let raw = "POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 147\r\n\r\n{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}],\"stream\":true,\"reasoning_effort\":\"low\",\"max_tokens\":64}"
+    let .Some(hreq) = parse_http_request(std.bytes.of_str(raw)) else {
+        assert false
+        return
+    }
+    assert hreq.method == "POST"
+    assert hreq.path == "/v1/chat/completions"
+    match parse_chat_completion_req(hreq.body, "0") {
+        .Ok(creq) => {
+            assert creq.model == "inkling-2-mini"
+            assert creq.messages.len() == 2
+            assert creq.messages[0].role == "system"
+            assert creq.messages[0].content == "sys"
+            assert creq.messages[1].content == "hi"
+            assert creq.stream
+            assert creq.effort == "0.2"
+            assert creq.max_tokens == 64
+        },
+        .Err(_) => {
+            assert false
+        },
     }
 }

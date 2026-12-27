@@ -568,11 +568,14 @@ fn run_layer_batch(
     next_n_blocks
 }
 
-/// Batched prompt prefill across `prompt_ids` (chunked in batches of up to 32 tokens).
-/// Computes logits for the FINAL prompt token into `sc.logits`.
-pub fn forward_prefill_batch(
+/// Batched prompt prefill across `prompt_ids` starting at KV position `start_pos`
+/// (chunked in batches of up to 32 tokens). When `compute_final_logits` is true,
+/// computes logits for the FINAL token into `sc.logits`.
+pub fn forward_prefill_batch_at(
     model: InklingModel,
     prompt_ids: [u64],
+    start_pos: u64,
+    compute_final_logits: bool,
     fd: std.os.Fd,
     mut ec: ExpertCache,
     mut kv: KvCache,
@@ -592,14 +595,15 @@ pub fn forward_prefill_batch(
     let blk_stride = max_blocks * d
     let use_accel = model.backend == BackendKind.Metal
 
-    let pos0: u64 = 0
-    while pos0 < n_total {
-        let m = if n_total - pos0 < chunk_max { n_total - pos0 } else { chunk_max }
-        let is_final_chunk = (pos0 + m) == n_total
+    let rel_pos: u64 = 0
+    while rel_pos < n_total {
+        let m = if n_total - rel_pos < chunk_max { n_total - rel_pos } else { chunk_max }
+        let pos0 = start_pos + rel_pos
+        let is_final_chunk = (rel_pos + m) == n_total
 
         // Load embeddings + RMSNorm for all `m` tokens in this chunk
         for t in 0..m {
-            let tid = prompt_ids[pos0 + t]
+            let tid = prompt_ids[rel_pos + t]
             let emb_row_raw = std.sys.Fs.read_exact_at(fd, model.tok_embd_abs_off + tid * model.tok_embd_row_bytes, model.tok_embd_row_bytes)?
             load_row_typed(model.tok_embd_ty, emb_row_raw, 0, d, mut sc.ctrl_tmp)
             let to = t * d
@@ -690,7 +694,7 @@ pub fn forward_prefill_batch(
             }
         }
 
-        if is_final_chunk {
+        if is_final_chunk && compute_final_logits {
             let last = m - 1
             let lo = last * d
             let bo = last * blk_stride
@@ -710,6 +714,19 @@ pub fn forward_prefill_batch(
                 }
             }
         }
-        pos0 += m
+        rel_pos += m
     }
+}
+
+/// Batched prompt prefill across `prompt_ids` from position 0.
+/// Computes logits for the FINAL prompt token into `sc.logits`.
+pub fn forward_prefill_batch(
+    model: InklingModel,
+    prompt_ids: [u64],
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    forward_prefill_batch_at(model, prompt_ids, 0, true, fd, mut ec, mut kv, mut sc)?
 }

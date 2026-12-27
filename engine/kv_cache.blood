@@ -341,3 +341,119 @@ pub fn KvCache.read_head_window(
 pub fn KvCache.conv_offset(cache: KvCache, il: u64, ch_off: u64) -> u64 {
     il * cache.conv_slot_stride + ch_off * (cache.n_conv - 1)
 }
+
+/// Compact snapshot of one layer slot's active prefix KV bytes.
+pub struct LayerKvSnap {
+    pub is_swa: bool
+    pub len: u64
+    pub ring_k: Vec<u8>
+    pub ring_v: Vec<u8>
+    pub pages: Vec<KvPage>
+}
+
+/// Exact KV + short-conv prefix snapshot for zero-recompute system-prompt reuse across daemon requests.
+pub struct KvPrefixSnapshot {
+    pub token_ids: Vec<u64>
+    pub slots: Vec<LayerKvSnap>
+    pub conv_state: Vec<f32>
+}
+
+pub fn kv_prefix_snapshot_empty() -> KvPrefixSnapshot {
+    KvPrefixSnapshot { token_ids: [], slots: [], conv_state: [] }
+}
+
+pub fn u64_slices_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Snapshot only the populated prefix bytes of `cache` plus its exact `conv_state`.
+pub fn KvCache.snapshot_prefix(cache: KvCache, prefix_ids: [u64]) -> KvPrefixSnapshot {
+    let ids: Vec<u64> = Vec.with_capacity<u64>(prefix_ids.len())
+    for i in 0..prefix_ids.len() {
+        ids.push(prefix_ids[i])
+    }
+    let snaps: Vec<LayerKvSnap> = Vec.with_capacity<LayerKvSnap>(cache.n_slots)
+    for il in 0..cache.n_slots {
+        let s = cache.slots[il]
+        if s.is_swa {
+            let keep_toks = if s.len < s.cap_tokens { s.len } else { s.cap_tokens }
+            let keep_bytes = keep_toks * s.row_bytes
+            let rk = if keep_bytes > 0 { s.ring_k.slice(0, keep_bytes) } else { [] }
+            let rv = if keep_bytes > 0 { s.ring_v.slice(0, keep_bytes) } else { [] }
+            snaps.push(LayerKvSnap {
+                is_swa: true,
+                len: s.len,
+                ring_k: move rk,
+                ring_v: move rv,
+                pages: [],
+            })
+        } else {
+            let active_pages = if s.len == 0 { 0 } else { (s.len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS }
+            let n_copy = if active_pages < s.pages.len() { active_pages } else { s.pages.len() }
+            let ps: Vec<KvPage> = Vec.with_capacity<KvPage>(n_copy)
+            for p in 0..n_copy {
+                ps.push(KvPage {
+                    k_data: s.pages[p].k_data.clone(),
+                    v_data: s.pages[p].v_data.clone(),
+                })
+            }
+            snaps.push(LayerKvSnap {
+                is_swa: false,
+                len: s.len,
+                ring_k: [],
+                ring_v: [],
+                pages: move ps,
+            })
+        }
+    }
+    KvPrefixSnapshot {
+        token_ids: move ids,
+        slots: move snaps,
+        conv_state: cache.conv_state.clone(),
+    }
+}
+
+/// Restore a previously captured prefix snapshot into `cache` in-place (bit-exact).
+pub fn KvCache.restore_prefix(mut cache: KvCache, snap: KvPrefixSnapshot) -> bool {
+    if snap.slots.len() != cache.n_slots || snap.conv_state.len() != cache.conv_state.len() {
+        return false
+    }
+    for il in 0..cache.n_slots {
+        let sn = snap.slots[il]
+        cache.slots[il].len = sn.len
+        if sn.is_swa {
+            let n = sn.ring_k.len()
+            for i in 0..n {
+                cache.slots[il].ring_k[i] = sn.ring_k[i]
+                cache.slots[il].ring_v[i] = sn.ring_v[i]
+            }
+        } else {
+            let page_bytes = KV_PAGE_TOKENS * cache.row_bytes
+            while cache.slots[il].pages.len() < sn.pages.len() {
+                cache.slots[il].pages.push(KvPage {
+                    k_data: make_zero_bytes(page_bytes),
+                    v_data: make_zero_bytes(page_bytes),
+                })
+            }
+            for p in 0..sn.pages.len() {
+                let n = sn.pages[p].k_data.len()
+                for i in 0..n {
+                    cache.slots[il].pages[p].k_data[i] = sn.pages[p].k_data[i]
+                    cache.slots[il].pages[p].v_data[i] = sn.pages[p].v_data[i]
+                }
+            }
+        }
+    }
+    for i in 0..snap.conv_state.len() {
+        cache.conv_state[i] = snap.conv_state[i]
+    }
+    true
+}

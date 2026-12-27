@@ -575,3 +575,64 @@ test "e2e batched grouped-expert prefill matches sequential prefill" {
         assert ok
     }
 }
+
+fn run_prefix_kv_snapshot_matches_full() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    if !metal_available() {
+        return true
+    }
+    let tmp = std.r#test.TempDir.with_prefix("inkling_pfx_")?
+    defer { close_tempdir_quiet(move tmp) }
+    let path = tmp.join("pfx.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.NVFP4)?
+
+    let m = load_inkling_model(path, BackendKind.Metal)?
+    defer { m.release_metal() }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let prefix: Vec<u64> = [0, 1, 2, 3]
+    let suffix: Vec<u64> = [4, 5, 2]
+    let full: Vec<u64> = [0, 1, 2, 3, 4, 5, 2]
+
+    // Reference: full from-scratch prefill + 1 decode step
+    let ec1 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    defer { ec1.release_metal() }
+    let kv1 = kv_cache_new(m.cfg, 64, KvQuantMode.Q4_0)
+    let sc1 = scratch_new(m.cfg, 64)
+    forward_prefill_batch(m, full, fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m, 1, full.len(), fd, mut ec1, mut kv1, mut sc1)?
+
+    // Cached path: prefill prefix -> snapshot -> pollute KV with junk -> restore -> prefill suffix -> decode
+    let ec2 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    defer { ec2.release_metal() }
+    let kv2 = kv_cache_new(m.cfg, 64, KvQuantMode.Q4_0)
+    let sc2 = scratch_new(m.cfg, 64)
+    forward_prefill_batch_at(m, prefix, 0, false, fd, mut ec2, mut kv2, mut sc2)?
+    let snap = kv2.snapshot_prefix(prefix)
+    // Overwrite KV & short-conv with a completely different sequence to prove restore is complete!
+    forward_prefill_batch_at(m, [5, 4, 3, 2, 1], 4, false, fd, mut ec2, mut kv2, mut sc2)?
+    if !kv2.restore_prefix(snap) {
+        return false
+    }
+    forward_prefill_batch_at(m, suffix, prefix.len(), true, fd, mut ec2, mut kv2, mut sc2)?
+    forward_token(m, 1, full.len(), fd, mut ec2, mut kv2, mut sc2)?
+
+    let max_d: f32 = 0.0
+    for i in 0..m.cfg.vocab_size_unpadded {
+        let diff = std.f32.abs(sc1.logits[i] - sc2.logits[i])
+        if diff > max_d { max_d = diff }
+    }
+    max_d < 0.02
+}
+
+test "e2e kv prefix snapshot restore matches full prefill" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_prefix_kv_snapshot_matches_full()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
