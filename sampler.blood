@@ -1,0 +1,140 @@
+namespace inkling
+
+/// Sampling parameters for autoregressive token selection.
+@derive(Copy)
+pub struct SamplerConfig {
+    pub temperature: f32
+    pub top_k: u64
+    pub top_p: f32
+    pub seed: u64
+}
+
+pub fn sampler_greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn xorshift64_next(state: u64) -> (u64, u64) {
+    let x = if state == 0 { 0x9E3779B97F4A7C15 } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    (x, x)
+}
+
+pub fn rand_f32(state: u64) -> (f32, u64) {
+    let (r, next) = xorshift64_next(state)
+    let u = ((r >> 40).to_f32()) / 16777216.0
+    (u, next)
+}
+
+/// Sample next token id from `logits[0..vocab_len]`, updating `rng_state`.
+pub fn sample_logits(logits: [f32], vocab_len: u64, cfg: SamplerConfig, rng_state: u64) -> (u64, u64) {
+    if vocab_len == 0 {
+        return (0, rng_state)
+    }
+
+    // Fast path: greedy argmax
+    if cfg.temperature <= 0.0001 || cfg.top_k == 1 {
+        let best_id: u64 = 0
+        let best_v = logits[0]
+        for i in 1..vocab_len {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_id = i
+            }
+        }
+        return (best_id, rng_state)
+    }
+
+    let k = if cfg.top_k == 0 || cfg.top_k > vocab_len {
+        if vocab_len < 64 { vocab_len } else { 64 }
+    } else {
+        cfg.top_k
+    }
+
+    // Select top-k candidates (O(V * k) without mutating logits)
+    let cand_ids: Vec<u64> = Vec.with_capacity<u64>(k)
+    let cand_vals: Vec<f32> = Vec.with_capacity<f32>(k)
+    let min_pos: u64 = 0
+    for i in 0..vocab_len {
+        let v = logits[i]
+        if cand_vals.len() < k {
+            cand_ids.push(i)
+            cand_vals.push(v)
+            if cand_vals[cand_vals.len() - 1] < cand_vals[min_pos] {
+                min_pos = cand_vals.len() - 1
+            }
+        } else if v > cand_vals[min_pos] {
+            cand_ids[min_pos] = i
+            cand_vals[min_pos] = v
+            min_pos = 0
+            for j in 1..k {
+                if cand_vals[j] < cand_vals[min_pos] {
+                    min_pos = j
+                }
+            }
+        }
+    }
+
+    // Sort candidates descending by logit (insertion sort; k is small)
+    for i in 1..cand_vals.len() {
+        let key_v = cand_vals[i]
+        let key_id = cand_ids[i]
+        let j = i
+        while j > 0 && cand_vals[j - 1] < key_v {
+            cand_vals[j] = cand_vals[j - 1]
+            cand_ids[j] = cand_ids[j - 1]
+            j -= 1
+        }
+        cand_vals[j] = key_v
+        cand_ids[j] = key_id
+    }
+
+    let inv_t = 1.0 / cfg.temperature
+    let max_l = cand_vals[0] * inv_t
+    let probs: Vec<f32> = Vec.with_capacity<f32>(cand_vals.len())
+    let total: f32 = 0.0
+    for i in 0..cand_vals.len() {
+        let p = std.f32.exp(cand_vals[i] * inv_t - max_l)
+        probs.push(p)
+        total += p
+    }
+    if total <= 0.0 {
+        return (cand_ids[0], rng_state)
+    }
+    for p in mut probs {
+        p = p / total
+    }
+
+    // Apply top-p cutoff
+    let cutoff_p = if cfg.top_p > 0.0 && cfg.top_p < 1.0 { cfg.top_p } else { 1.0 }
+    let cum: f32 = 0.0
+    let keep = probs.len()
+    for i in 0..probs.len() {
+        cum += probs[i]
+        if cum >= cutoff_p {
+            keep = i + 1
+            break
+        }
+    }
+    let keep_sum: f32 = 0.0
+    for i in 0..keep {
+        keep_sum += probs[i]
+    }
+    let (u, next_rng) = rand_f32(rng_state)
+    let target = u * keep_sum
+    let acc: f32 = 0.0
+    for i in 0..keep {
+        acc += probs[i]
+        if acc >= target {
+            return (cand_ids[i], next_rng)
+        }
+    }
+    (cand_ids[0], next_rng)
+}

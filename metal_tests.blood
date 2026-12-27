@@ -1,0 +1,115 @@
+namespace inkling
+
+test "metal bridge available and matvec matches cpu" {
+    provide { MetalHost } {
+        if !metal_available() {
+            // Non-Metal environments gracefully fall back to CPU
+            assert true
+            return
+        }
+
+        let n_rows: u64 = 16
+        let n_cols: u64 = 64
+        let x = make_f32_vec(n_cols, 0.42)
+        let w_f32 = make_f32_vec(n_rows * n_cols, 1.37)
+
+        // 1) F32
+        let w_f32_bytes: Vec<u8> = make_zero_bytes(n_rows * n_cols * 4)
+        for i in 0..(n_rows * n_cols) {
+            write_f32_le(mut w_f32_bytes, i * 4, w_f32[i])
+        }
+        let out_cpu = zeros_f32(n_rows)
+        let out_gpu = zeros_f32(n_rows)
+        matvec_typed(GgmlType.F32, w_f32_bytes, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.F32, w_f32_bytes, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.001)
+        }
+
+        // 2) F16
+        let w_f16_bytes: Vec<u8> = make_zero_bytes(n_rows * n_cols * 2)
+        for i in 0..(n_rows * n_cols) {
+            write_f16_le(mut w_f16_bytes, i * 2, w_f32[i])
+        }
+        matvec_typed(GgmlType.F16, w_f16_bytes, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.F16, w_f16_bytes, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.005)
+        }
+
+        // 3) Q8_0
+        let w_q8_bytes: Vec<u8> = make_zero_bytes(n_rows * (n_cols / 32) * 34)
+        quantize_q8_0(w_f32, mut w_q8_bytes)
+        matvec_typed(GgmlType.Q8_0, w_q8_bytes, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.Q8_0, w_q8_bytes, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.005)
+        }
+
+        // 4) Q4_0
+        let w_q4_bytes: Vec<u8> = make_zero_bytes(n_rows * (n_cols / 32) * 18)
+        quantize_q4_0(w_f32, mut w_q4_bytes)
+        matvec_typed(GgmlType.Q4_0, w_q4_bytes, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.Q4_0, w_q4_bytes, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.005)
+        }
+    }
+}
+
+fn run_metal_e2e_matches_cpu() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    if !metal_available() {
+        return true
+    }
+    let tmp = std.r#test.TempDir.with_prefix("inkling_mtl_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("mtl.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q4_0)?
+
+    let m_cpu = load_inkling_model(path, BackendKind.Cpu)?
+    let m_mtl = load_inkling_model(path, BackendKind.Metal)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let ec1 = expert_cache_new(m_cpu.expert_descs, m_cpu.streamed_expert_total_bytes * 2)
+    let kv1 = kv_cache_new(m_cpu.cfg, 64, KvQuantMode.Q8_0)
+    let sc1 = scratch_new(m_cpu.cfg, 64)
+
+    let ec2 = expert_cache_new_with_metal(m_mtl.expert_descs, m_mtl.streamed_expert_total_bytes * 2, true)
+    defer {
+        ec2.release_metal()
+        m_mtl.release_metal()
+    }
+    let kv2 = kv_cache_new(m_mtl.cfg, 64, KvQuantMode.Q8_0)
+    let sc2 = scratch_new(m_mtl.cfg, 64)
+
+    forward_token(m_cpu, 0, 0, fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m_mtl, 0, 0, fd, mut ec2, mut kv2, mut sc2)?
+    forward_token(m_cpu, 3, 1, fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m_mtl, 3, 1, fd, mut ec2, mut kv2, mut sc2)?
+
+    let max_d: f32 = 0.0
+    for i in 0..m_cpu.cfg.vocab_size_unpadded {
+        let diff = std.f32.abs(sc1.logits[i] - sc2.logits[i])
+        if diff > max_d {
+            max_d = diff
+        }
+    }
+    max_d < 0.01
+}
+
+test "e2e inkling2_loop metal matches cpu" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_metal_e2e_matches_cpu()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}

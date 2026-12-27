@@ -1,0 +1,261 @@
+namespace inkling
+
+fn run_streaming_equals_pinned(expert_ty: GgmlType) -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_e2e_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("synth.gguf")?
+    write_synthetic_inkling_gguf(path, expert_ty)?
+
+    let model = load_inkling_model(path, BackendKind.Cpu)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    // Run A: pinned all experts (huge budget)
+    let ec_all = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv_all = kv_cache_new(model.cfg, 64, KvQuantMode.F32)
+    let sc_all = scratch_new(model.cfg, 64)
+    forward_token(model, 0, 0, fd, mut ec_all, mut kv_all, mut sc_all)?
+    forward_token(model, 3, 1, fd, mut ec_all, mut kv_all, mut sc_all)?
+    if ec_all.evictions != 0 {
+        return false
+    }
+
+    // Run B: strict SSD streaming budget (fits only ~4 experts at a time -> forces evictions!)
+    let one_slab = model.expert_descs[0].gate_up_stride_bytes + model.expert_descs[0].down_stride_bytes
+    let ec_str = expert_cache_new(model.expert_descs, one_slab * 4)
+    let kv_str = kv_cache_new(model.cfg, 64, KvQuantMode.F32)
+    let sc_str = scratch_new(model.cfg, 64)
+    forward_token(model, 0, 0, fd, mut ec_str, mut kv_str, mut sc_str)?
+    forward_token(model, 3, 1, fd, mut ec_str, mut kv_str, mut sc_str)?
+    if ec_str.evictions == 0 || ec_str.resident_bytes > one_slab * 4 {
+        return false
+    }
+
+    // Streaming/eviction MUST be bit-for-bit lossless vs pinned!
+    for i in 0..model.cfg.vocab_size_unpadded {
+        if !approx_eq(sc_all.logits[i], sc_str.logits[i], 0.00001) {
+            return false
+        }
+    }
+    true
+}
+
+fn run_prefill_skip_logits_matches_full() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_prefill_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("pf.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q8_0)?
+    let model = load_inkling_model(path, BackendKind.Cpu)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let ec1 = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv1 = kv_cache_new(model.cfg, 64, KvQuantMode.F32)
+    let sc1 = scratch_new(model.cfg, 64)
+
+    let ec2 = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv2 = kv_cache_new(model.cfg, 64, KvQuantMode.F32)
+    let sc2 = scratch_new(model.cfg, 64)
+
+    let prompt: Vec<u64> = [0, 1, 2, 3]
+    for p in 0..prompt.len() {
+        let is_last = (p + 1) == prompt.len()
+        forward_token_opt(model, prompt[p], p, true, fd, mut ec1, mut kv1, mut sc1)?
+        forward_token_opt(model, prompt[p], p, is_last, fd, mut ec2, mut kv2, mut sc2)?
+    }
+
+    for i in 0..model.cfg.vocab_size_unpadded {
+        if !approx_eq(sc1.logits[i], sc2.logits[i], 0.00001) {
+            return false
+        }
+    }
+    true
+}
+
+test "e2e prefill skip logits matches full" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_prefill_skip_logits_matches_full()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+fn run_unsupported_type_and_symlink_tests() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, MetalHost } fails { std.sys.IoError, std.sys.Nonzero, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_sym_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let real_path = tmp.join("real.gguf")?
+    let link_path = tmp.join("link.gguf")?
+    write_synthetic_inkling_gguf(real_path, GgmlType.F32)?
+
+    // 1) Symlink open MUST work via stat_fd (not fail premature EOF from lstat)
+    let ln_cmd = std.sys.Command {
+        program: "ln",
+        args: ["-s", real_path.clone(), link_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(ln_cmd)?
+    let idx = gguf_open(link_path)?
+    let cfg = parse_inkling_config(idx)?
+    // Actual GGUF budget must be strictly greater than 0 and reflect F32 sizes (not tiny preset)
+    let b_actual = compute_memory_budget_from_gguf(idx, cfg, 16, 4096, KvQuantMode.Q4_0)
+    let b_32k = compute_memory_budget_from_gguf(idx, cfg, 16, 32768, KvQuantMode.Q4_0)
+    if b_actual.pinned_weight_bytes == 0 || b_32k.scratch_bytes <= b_actual.scratch_bytes {
+        return false
+    }
+
+    // 2) Unsupported GGML tensor type MUST fail loudly with tensor name & type ID
+    let bad_path = tmp.join("bad_ty.gguf")?
+    let kvs: Vec<GgufWriterKv> = [
+        GgufWriterKv { key: "general.architecture", val: MetaVal.Str("inkling2_loop") },
+    ]
+    let ts: Vec<GgufWriterTensor> = [
+        GgufWriterTensor { name: "mystery.weight", dims: [4, 4], ty: GgmlType.Unknown, data: make_zero_bytes(32) },
+    ]
+    gguf_write_file(bad_path, kvs, ts)?
+    let bad_idx = gguf_open(bad_path)?
+    let .Some(bad_ti) = bad_idx.tensors.get_view("mystery.weight") else {
+        return false
+    }
+    let rejected_ty = try {
+        check_tensor_supported(bad_ti)?
+        false
+    } catch {
+        GgufError { msg } => msg.contains("mystery.weight") && msg.contains("255"),
+    }
+    if !rejected_ty {
+        return false
+    }
+
+    // 3) Dimension mismatch MUST fail loudly
+    let bad_dim = try {
+        check_dims_2d(bad_ti, 8, 2)?
+        false
+    } catch {
+        GgufError { msg } => msg.contains("dimension mismatch"),
+    }
+    bad_dim
+}
+
+test "symlink open, actual budget, unknown type, and dim validation" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_unsupported_type_and_symlink_tests()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "e2e inkling2_loop f32 streaming equals pinned" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_streaming_equals_pinned(GgmlType.F32)?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "e2e inkling2_loop q4_0 streaming equals pinned" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_streaming_equals_pinned(GgmlType.Q4_0)?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+fn run_kv_quant_e2e() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_kv_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("synth_kv.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q8_0)?
+    let model = load_inkling_model(path, BackendKind.Cpu)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let ec1 = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv32 = kv_cache_new(model.cfg, 64, KvQuantMode.F32)
+    let sc32 = scratch_new(model.cfg, 64)
+
+    let ec2 = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv8 = kv_cache_new(model.cfg, 64, KvQuantMode.Q8_0)
+    let sc8 = scratch_new(model.cfg, 64)
+
+    let ec3 = expert_cache_new(model.expert_descs, model.streamed_expert_total_bytes * 2)
+    let kv4 = kv_cache_new(model.cfg, 64, KvQuantMode.Q4_0)
+    let sc4 = scratch_new(model.cfg, 64)
+
+    let prompt: Vec<u64> = [0, 1, 2, 3]
+    for p in 0..prompt.len() {
+        forward_token(model, prompt[p], p, fd, mut ec1, mut kv32, mut sc32)?
+        forward_token(model, prompt[p], p, fd, mut ec2, mut kv8, mut sc8)?
+        forward_token(model, prompt[p], p, fd, mut ec3, mut kv4, mut sc4)?
+    }
+
+    // Q8_0 KV must match F32 KV very closely; Q4_0 reasonably closely
+    let max_d8: f32 = 0.0
+    let max_d4: f32 = 0.0
+    for i in 0..model.cfg.vocab_size_unpadded {
+        let d8 = std.f32.abs(sc32.logits[i] - sc8.logits[i])
+        let d4 = std.f32.abs(sc32.logits[i] - sc4.logits[i])
+        if d8 > max_d8 {
+            max_d8 = d8
+        }
+        if d4 > max_d4 {
+            max_d4 = d4
+        }
+    }
+    max_d8 < 0.05 && max_d4 < 0.5 && kv8.kv_allocated_bytes() < kv32.kv_allocated_bytes() && kv4.kv_allocated_bytes() < kv8.kv_allocated_bytes()
+}
+
+test "e2e kv cache q8_0 and q4_0 accuracy" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_kv_quant_e2e()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "sampler greedy and top-p determinism" {
+    let logits: Vec<f32> = [0.1, 2.5, -0.3, 1.8, 0.4]
+    let (g, _) = sample_logits(logits, 5, sampler_greedy(), 42)
+    assert g == 1
+    let sc = SamplerConfig { temperature: 0.8, top_k: 3, top_p: 0.9, seed: 12345 }
+    let (a, _s1) = sample_logits(logits, 5, sc, sc.seed)
+    let (b, _s2) = sample_logits(logits, 5, sc, sc.seed)
+    assert a == b
+}

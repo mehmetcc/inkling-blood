@@ -1,0 +1,75 @@
+namespace inkling
+
+fn make_bpe_test_tokenizer(toks: Vec<str>, merges: Vec<str>) -> Tokenizer {
+    let tok_map: Map<str, u64> = Map.new()
+    let specials: Vec<str> = []
+    for i in 0..toks.len() {
+        let t = toks[i].clone()
+        if is_special_piece(t) {
+            specials.push(t.clone())
+        }
+        tok_map.insert(move t, i)
+    }
+    let merge_map: Map<str, u64> = Map.new()
+    for i in 0..merges.len() {
+        merge_map.insert(merges[i].clone(), i)
+    }
+    let (b2s, s2b) = build_byte_tables()
+    Tokenizer {
+        tokens: toks.clone(),
+        token_to_id: move tok_map,
+        merges: move merge_map,
+        special_tokens: move specials,
+        byte_to_sym: move b2s,
+        sym_to_byte: move s2b,
+        is_byte_bpe: true,
+        bos_id: 0,
+        eos_id: 1,
+        add_bos: false,
+    }
+}
+
+test "tokenizer ranked bpe merge precedence" {
+    // `b c` (rank 0) outranks `a b` (rank 1) -> "abc" MUST encode as [a, bc], NOT [ab, c]!
+    let toks: Vec<str> = ["a", "b", "c", "ab", "bc", "abc"]
+    let merges: Vec<str> = ["b c", "a b"]
+    let tok = make_bpe_test_tokenizer(toks, merges)
+    let ids = tok.encode("abc")
+    assert ids.len() == 2
+    assert ids[0] == 0
+    assert ids[1] == 4
+    assert tok.decode(ids) == "abc"
+}
+
+test "tokenizer byte-level spaces and split utf8 decode" {
+    // U+00E9 'é' is UTF-8 bytes [0xC3, 0xA9] -> GPT-2 byte-level symbols for those two bytes
+    let (b2s, _s2b) = build_byte_tables()
+    let e_hi = b2s[0xC3].clone()
+    let e_lo = b2s[0xA9].clone()
+    let sp = b2s[0x20].clone() // 'Ġ'
+    let toks: Vec<str> = [sp, "hi", e_hi, e_lo, "<|endoftext|>"]
+    let tok = make_bpe_test_tokenizer(toks, [])
+    // Decoding split multi-byte UTF-8 across IDs [2, 3] MUST yield "é"
+    let decoded_e = tok.decode([2, 3])
+    assert decoded_e == "é"
+    // Decoding byte-level space + word MUST yield " hi"
+    let decoded_sp = tok.decode([0, 1])
+    assert decoded_sp == " hi"
+    // Special token is matched atomically
+    let ids = tok.encode("<|endoftext|>")
+    assert ids.len() == 1
+    assert ids[0] == 4
+}
+
+test "tokenizer eos before push yields empty completion" {
+    let toks: Vec<str> = ["hello", "<|endoftext|>"]
+    let tok = make_bpe_test_tokenizer(toks, [])
+    tok.eos_id = 1
+    let gen_ids: Vec<u64> = []
+    let next_id: u64 = 1
+    if next_id != tok.eos_id {
+        gen_ids.push(next_id)
+    }
+    assert gen_ids.len() == 0
+    assert tok.decode(gen_ids) == ""
+}

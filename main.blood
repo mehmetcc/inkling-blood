@@ -1,0 +1,410 @@
+namespace inkling
+
+fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn fmt_mb(bytes: u64) -> str {
+    let mb = bytes.to_f64() / (1024.0 * 1024.0)
+    let whole = mb.to_u64()
+    let frac = ((mb - whole.to_f64()) * 10.0).to_u64()
+    "${whole}.${frac} MB"
+}
+
+fn fmt_gb(bytes: u64) -> str {
+    let gb = bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
+    let whole = gb.to_u64()
+    let frac = ((gb - whole.to_f64()) * 100.0).to_u64()
+    let pad = if frac < 10 { "0" } else { "" }
+    "${whole}.${pad}${frac} GB"
+}
+
+fn print_budget_report_val(label: str, cfg: InklingConfig, b: MemoryBudget, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("Inkling Budget Report (${cfg.arch}) [$label]")?
+    print_line("  Target RAM:            ${ram_gb} GB (OS reserve: ${fmt_gb(b.os_reserve_bytes)})")?
+    print_line("  Layers:                ${cfg.n_phys} phys -> ${cfg.n_slots()} logical slots (${cfg.loop_cfg.n_passes}x loop on [${cfg.loop_cfg.core_start}..${cfg.loop_cfg.core_end}))")?
+    print_line("  Context / KV mode:     ${ctx_len} tokens / ${kv_mode_name(kv_mode)}")?
+    print_line("  Pinned weights:        ${fmt_gb(b.pinned_weight_bytes)} (${fmt_mb(b.pinned_weight_bytes)})")?
+    print_line("  MoE experts total:     ${fmt_gb(b.streamed_expert_total_bytes)}")?
+    print_line("  Expert cache budget:   ${fmt_gb(b.expert_cache_budget_bytes)} (${b.pct_experts_cached.to_u64()}% cached, ~${b.experts_per_layer_fit}/${cfg.n_experts} experts/layer)")?
+    print_line("  KV cache (SWA ring):   ${fmt_mb(b.kv_swa_bytes)}")?
+    print_line("  KV cache (Full paged): ${fmt_mb(b.kv_full_bytes)}")?
+    print_line("  KV cache TOTAL:        ${fmt_mb(b.kv_total_bytes)} (naive 48L F32: ${fmt_gb(b.kv_naive_f32_bytes)})")?
+    print_line("  Short-conv state:      ${fmt_mb(b.conv_state_bytes)}")?
+    print_line("  Scratch buffers:       ${fmt_mb(b.scratch_bytes)}")?
+    print_line("  Fits all in RAM:       ${b.fits_all_in_ram}")?
+    print_line("  Fits with streaming:   ${b.fits_streaming}")?
+}
+
+fn print_budget_report(cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, 56, 56)
+    print_budget_report_val("4-bit preset estimate", cfg, b, ram_gb, ctx_len, kv_mode)?
+}
+
+fn cmd_inspect(path: str) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+    let idx = gguf_open(path)?
+    let cfg = parse_inkling_config(idx)?
+    print_line("Model:        $path")?
+    print_line("GGUF version: ${idx.version} (${idx.tensor_order.len()} tensors, ${fmt_mb(idx.file_size)})")?
+    print_line("Architecture: ${cfg.arch}")?
+    print_line("Hidden dim:   ${cfg.n_embd}")?
+    print_line("Layers:       ${cfg.n_phys} phys -> ${cfg.n_slots()} logical slots")?
+    if cfg.loop_cfg.enabled {
+        print_line("Loop core:    [${cfg.loop_cfg.core_start}, ${cfg.loop_cfg.core_end}) x ${cfg.loop_cfg.n_passes} passes (gate_rank=${cfg.loop_cfg.gate_rank})")?
+    }
+    print_line("Attention:    ${cfg.n_head} Q / ${cfg.n_head_kv} KV heads, head_dim=${cfg.head_dim}, SWA=${cfg.sliding_window}, d_rel=${cfg.n_relative}")?
+    print_line("MoE:          ${cfg.n_experts} experts, top-${cfg.n_expert_used}, ff=${cfg.n_ff_exp}")?
+    print_line("Vocab:        ${cfg.vocab_size_unpadded} unpadded / ${cfg.vocab_size_padded} padded")?
+}
+
+fn run_inference(
+    path: str,
+    prompt: str,
+    max_tokens: u64,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    kv_mode: KvQuantMode,
+    backend: BackendKind,
+    sampler_cfg: SamplerConfig,
+) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+    let t0 = std.perf.now_ns()
+    let model = load_inkling_model(path, backend)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let budget_bytes = if expert_cache_mb > 0 {
+        expert_cache_mb * 1024 * 1024
+    } else {
+        model.streamed_expert_total_bytes
+    }
+    let use_metal = backend == BackendKind.Metal
+    let ec = expert_cache_new_with_metal(model.expert_descs, budget_bytes, use_metal)
+    if budget_bytes < ec.min_slab_bytes && model.expert_descs.len() > 0 {
+        model.release_metal()
+        fail GgufError { msg: "expert cache budget ($budget_bytes bytes) is smaller than minimum expert slab (${ec.min_slab_bytes} bytes)" }
+    }
+    defer {
+        ec.release_metal()
+        model.release_metal()
+    }
+    let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
+    let sc = scratch_new(model.cfg, ctx_len)
+
+    let prompt_ids = model.tokenizer.encode(prompt)
+    if prompt_ids.len() == 0 {
+        prompt_ids.push(0)
+    }
+    if prompt_ids.len() > ctx_len {
+        fail GgufError { msg: "prompt length (${prompt_ids.len()} tokens) exceeds --ctx ($ctx_len)" }
+    }
+    let t_load = std.perf.now_ns()
+
+    // Prefill: only compute lm_head logits on the final prompt token
+    let pos: u64 = 0
+    for i in 0..prompt_ids.len() {
+        let is_last = (i + 1) == prompt_ids.len()
+        forward_token_opt(model, prompt_ids[i], pos, is_last, fd, mut ec, mut kv, mut sc)?
+        pos += 1
+    }
+    let t_prefill = std.perf.now_ns()
+
+    let rng = sampler_cfg.seed
+    let gen_ids: Vec<u64> = []
+    let t_gen_start = t_prefill
+    for _t in 0..max_tokens {
+        if pos >= ctx_len {
+            break
+        }
+        let (next_id, next_rng) = sample_logits(sc.logits, model.cfg.vocab_size_unpadded, sampler_cfg, rng)
+        rng = next_rng
+        if next_id == model.tokenizer.eos_id {
+            break
+        }
+        gen_ids.push(next_id)
+        forward_token(model, next_id, pos, fd, mut ec, mut kv, mut sc)?
+        pos += 1
+    }
+    let t_end = std.perf.now_ns()
+    let load_ms = (t_load - t0) / 1000000
+    let prefill_ms = (t_prefill - t_load) / 1000000
+    let gen_ms = (t_end - t_gen_start) / 1000000
+    let tok_s = if gen_ms > 0 { (gen_ids.len().to_f64() * 1000.0) / gen_ms.to_f64() } else { 0.0 }
+    let st = ec.stats()
+    let total_req = st.hits + st.misses
+    let hit_pct = if total_req > 0 { (st.hits * 100) / total_req } else { 0 }
+
+    print_line("Output: ${model.tokenizer.decode(gen_ids)}")?
+    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_s.to_u64()} tok/s)")?
+    print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}")?
+    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)}")?
+}
+
+fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_selftest_")?
+    defer {
+        std.r#test.TempDir.close(move tmp) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: failed to remove temp dir")
+            },
+        }
+    }
+    let path = tmp.join("selftest.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q4_0)?
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 unified memory)" } else { "cpu" }
+    let eff_backend = if use_metal { BackendKind.Metal } else { BackendKind.Cpu }
+    print_line("Running Inkling 2 Mini (inkling2_loop) selftest [backend=$bname, experts=q4_0, kv=q8_0]...")?
+    run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
+}
+
+fn default_model_file(quant: str) -> str {
+    if quant == "q3" || quant == "Q3" {
+        "Inkling-2-Mini-UD-Q3_K_XL.gguf"
+    } else {
+        "Inkling-2-Mini-UD-Q4_K_M.gguf"
+    }
+}
+
+fn default_model_path(quant: str) -> str {
+    std.path.join("models", default_model_file(quant))
+}
+
+fn download_model_if_missing(
+    dest_path: str,
+    repo: str,
+    file: str,
+    dry_run: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.sys.Fs.exists(dest_path)? {
+        print_line("Model already present: $dest_path")?
+        return
+    }
+    let url = "https://huggingface.co/$repo/resolve/main/$file"
+    if dry_run {
+        print_line("dry-run: would download")?
+        print_line("  url:  $url")?
+        print_line("  dest: $dest_path")?
+        return
+    }
+    let parent = std.path.parent(dest_path) catch {
+        std.NotFound { .. } => ".",
+    }
+    if parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let part_path = "$dest_path.part"
+    print_line("Downloading $file from $repo...")?
+    print_line("  url:  $url")?
+    print_line("  dest: $dest_path")?
+    let curl_cmd = std.sys.Command {
+        program: "curl",
+        args: ["-fL", "-C", "-", "--progress-bar", url, "-o", part_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(curl_cmd)?
+    let mv_cmd = std.sys.Command {
+        program: "mv",
+        args: [part_path.clone(), dest_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(mv_cmd)?
+    print_line("done: $dest_path")?
+}
+
+fn parse_backend_str(s: str) -> BackendKind {
+    if s == "metal" || s == "auto" {
+        BackendKind.Metal
+    } else {
+        BackendKind.Cpu
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("inkling — Inkling 2 Mini (inkling2_loop) inference engine in Blood")?
+    print_line("Usage:")?
+    print_line("  inkling download [--quant q4|q3] [--repo REPO] [--file FILE] [--out PATH] [--dry-run]")?
+    print_line("  inkling inspect <model.gguf>")?
+    print_line("  inkling budget [model.gguf] [--ram-gb 16] [--ctx 32768] [--kv q4|q8|f16|f32]")?
+    print_line("  inkling run [model.gguf] [--quant q4|q3] [--no-download] [--prompt TEXT] [--max-tokens N] [--expert-cache-mb M] [--ctx N] [--kv q4|q8|f16|f32] [--backend auto|cpu|metal] [--temp F] [--seed N]")?
+    print_line("  inkling selftest [--backend auto|cpu|metal]")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, MetalHost } {
+        let args = std.os.args()
+        let rc: u8 = try {
+            if args.len() == 0 {
+                print_usage()?
+                0
+            } else {
+                let cmd = args[0]
+                if cmd == "download" {
+                    let repo: str = "unsloth/Inkling-2-Mini-GGUF"
+                    let quant: str = "q4"
+                    let file: str = ""
+                    let out_path: str = ""
+                    let dry_run = false
+                    let i: u64 = 1
+                    while i < args.len() {
+                        let a = args[i]
+                        if a == "--quant" && i + 1 < args.len() {
+                            quant = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--repo" && i + 1 < args.len() {
+                            repo = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--file" && i + 1 < args.len() {
+                            file = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--out" && i + 1 < args.len() {
+                            out_path = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--dry-run" {
+                            dry_run = true
+                            i += 1
+                        } else {
+                            i += 1
+                        }
+                    }
+                    let eff_file = if file.len() > 0 { file } else { default_model_file(quant) }
+                    let eff_out = if out_path.len() > 0 { out_path } else { std.path.join("models", eff_file) }
+                    download_model_if_missing(eff_out, repo, eff_file, dry_run)?
+                    0
+                } else if cmd == "inspect" && args.len() >= 2 {
+                    cmd_inspect(args[1])?
+                    0
+                } else if cmd == "budget" {
+                    let ram_gb: u64 = 16
+                    let ctx_len: u64 = 32768
+                    let kv_mode = KvQuantMode.Q4_0
+                    let model_path: str = ""
+                    let i: u64 = 1
+                    while i < args.len() {
+                        let a = args[i]
+                        if a == "--ram-gb" && i + 1 < args.len() {
+                            ram_gb = std.num.parse_u64(args[i + 1]) ?? 16
+                            i += 2
+                        } else if a == "--ctx" && i + 1 < args.len() {
+                            ctx_len = std.num.parse_u64(args[i + 1]) ?? 32768
+                            i += 2
+                        } else if a == "--kv" && i + 1 < args.len() {
+                            kv_mode = kv_mode_from_str(args[i + 1]) ?? KvQuantMode.Q4_0
+                            i += 2
+                        } else {
+                            model_path = a.clone()
+                            i += 1
+                        }
+                    }
+                    if model_path.len() > 0 {
+                        let idx = gguf_open(model_path)?
+                        let cfg = parse_inkling_config(idx)?
+                        let b = compute_memory_budget_from_gguf(idx, cfg, ram_gb, ctx_len, kv_mode)
+                        print_budget_report_val("actual GGUF tensor sizes", cfg, b, ram_gb, ctx_len, kv_mode)?
+                    } else {
+                        print_budget_report(inkling_2_mini_config(), ram_gb, ctx_len, kv_mode)?
+                    }
+                    0
+                } else if cmd == "run" {
+                    let model_path: str = ""
+                    let quant: str = "q4"
+                    let no_download = false
+                    let prompt: str = "hello"
+                    let max_tokens: u64 = 32
+                    let ctx_len: u64 = 4096
+                    let cache_mb: u64 = 0
+                    let kv_mode = KvQuantMode.Q8_0
+                    let backend = BackendKind.Cpu
+                    let temp: f32 = 0.0
+                    let seed: u64 = 42
+                    let i: u64 = 1
+                    if i < args.len() && !args[i].starts_with("--") {
+                        model_path = args[i].clone()
+                        i += 1
+                    }
+                    while i < args.len() {
+                        let a = args[i]
+                        if a == "--prompt" && i + 1 < args.len() {
+                            prompt = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--quant" && i + 1 < args.len() {
+                            quant = args[i + 1].clone()
+                            i += 2
+                        } else if a == "--no-download" {
+                            no_download = true
+                            i += 1
+                        } else if a == "--max-tokens" && i + 1 < args.len() {
+                            max_tokens = std.num.parse_u64(args[i + 1]) ?? 32
+                            i += 2
+                        } else if a == "--ctx" && i + 1 < args.len() {
+                            ctx_len = std.num.parse_u64(args[i + 1]) ?? 4096
+                            i += 2
+                        } else if a == "--expert-cache-mb" && i + 1 < args.len() {
+                            cache_mb = std.num.parse_u64(args[i + 1]) ?? 0
+                            i += 2
+                        } else if a == "--kv" && i + 1 < args.len() {
+                            kv_mode = kv_mode_from_str(args[i + 1]) ?? KvQuantMode.Q8_0
+                            i += 2
+                        } else if a == "--backend" && i + 1 < args.len() {
+                            backend = parse_backend_str(args[i + 1])
+                            i += 2
+                        } else if a == "--temp" && i + 1 < args.len() {
+                            temp = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_f32()
+                            i += 2
+                        } else if a == "--seed" && i + 1 < args.len() {
+                            seed = std.num.parse_u64(args[i + 1]) ?? 42
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    let eff_path = if model_path.len() > 0 { model_path } else { default_model_path(quant) }
+                    if !std.sys.Fs.exists(eff_path)? && !no_download {
+                        print_line("Model not found at $eff_path — downloading automatically...")?
+                        download_model_if_missing(eff_path, "unsloth/Inkling-2-Mini-GGUF", default_model_file(quant), false)?
+                    }
+                    let scfg = SamplerConfig { temperature: temp, top_k: 40, top_p: 0.9, seed: seed }
+                    run_inference(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, backend, scfg)?
+                    0
+                } else if cmd == "selftest" {
+                    let backend = BackendKind.Cpu
+                    let i: u64 = 1
+                    while i < args.len() {
+                        if args[i] == "--backend" && i + 1 < args.len() {
+                            backend = parse_backend_str(args[i + 1])
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    cmd_selftest(backend)?
+                    0
+                } else {
+                    print_usage()?
+                    1
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => 1,
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("inkling error: download command failed")
+                1
+            },
+            GgufError { msg } => {
+                std.sys.Stdio.eprintln("inkling error: $msg")
+                1
+            },
+        }
+        rc
+    }
+}

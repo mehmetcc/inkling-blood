@@ -1,0 +1,237 @@
+namespace inkling
+
+fn mini_test_config() -> InklingConfig {
+    let swa: Vec<bool> = [true, true, false, true, true, false]
+    InklingConfig {
+        arch: "inkling2_loop",
+        n_embd: 64,
+        n_phys: 6,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 16,
+        n_relative: 4,
+        n_relative_extent: 16,
+        qk_clip: 22.627417,
+        rel_clip: 8.0,
+        rms_norm_eps: 0.000001,
+        log_scale_floor: 8192,
+        log_scale_alpha: 0.1,
+        attn_res_block_size: 2,
+        n_shortconv_l_cache: 4,
+        vocab_size_padded: 64,
+        vocab_size_unpadded: 60,
+        n_experts: 8,
+        n_expert_used: 2,
+        n_ff_exp: 32,
+        situ_beta: 4.0,
+        situ_linear_beta: 25.0,
+        expert_weights_scale: 8.0,
+        final_logit_softcap: 30.0,
+        sliding_window: 8,
+        is_swa_pattern: swa,
+        loop_cfg: LoopConfig {
+            enabled: true,
+            core_start: 2,
+            core_end: 4,
+            n_passes: 3,
+            gate_rank: 8,
+            varying: false,
+        },
+    }
+}
+
+test "kv cache swa ring cap and paged full growth" {
+    let cfg = mini_test_config()
+    let c = kv_cache_new(cfg, 256, KvQuantMode.F32)
+    let n_kv = cfg.n_embd_k_gqa()
+    let initial_bytes = c.kv_allocated_bytes()
+    // At init, only SWA slots are allocated; full slots start at 0 bytes
+    assert initial_bytes > 0
+
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    for i in 0..n_kv {
+        k.push(i.to_f32() * 0.1)
+        v.push(i.to_f32() * 0.2)
+    }
+
+    // Push 20 tokens across SWA slot 0 and full slot 2
+    for pos in 0..20u64 {
+        for i in 0..n_kv {
+            k[i] = (pos.to_f32() + i.to_f32() * 0.01)
+            v[i] = (pos.to_f32() * 2.0 + i.to_f32() * 0.01)
+        }
+        c.append_kv(0, pos, k, v)
+        c.append_kv(2, pos, k, v)
+    }
+
+    // SWA window for pos 19 with sliding_window=8 starts at 12
+    assert c.window_start(0, 19) == 12
+    // Full window always starts at 0
+    assert c.window_start(2, 19) == 0
+    // Full slot allocated 1 page (64 tokens)
+    assert c.slots[2].pages.len() == 1
+    assert c.kv_allocated_bytes() > initial_bytes
+
+    // Read back head 0 of SWA slot 0 (tokens 12..20)
+    let kt: Vec<f32> = []
+    let vt: Vec<f32> = []
+    for _i in 0..n_kv {
+        kt.push(0.0)
+        vt.push(0.0)
+    }
+    let ko: Vec<f32> = []
+    let vo: Vec<f32> = []
+    for _i in 0..(8u64 * cfg.head_dim) {
+        ko.push(0.0)
+        vo.push(0.0)
+    }
+    c.read_head_window(0, 0, 12, 20, mut kt, mut vt, mut ko, mut vo)
+    assert approx_eq(ko[0], 12.0, 0.0001)
+    assert approx_eq(vo[0], 24.0, 0.0001)
+    assert approx_eq(ko[7 * cfg.head_dim], 19.0, 0.0001)
+}
+
+test "kv cache quantized compression ratio and accuracy" {
+    let cfg = mini_test_config()
+    let c32 = kv_cache_new(cfg, 128, KvQuantMode.F32)
+    let c8 = kv_cache_new(cfg, 128, KvQuantMode.Q8_0)
+    let c4 = kv_cache_new(cfg, 128, KvQuantMode.Q4_0)
+
+    let n_kv = cfg.n_embd_k_gqa()
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    for i in 0..n_kv {
+        k.push(std.f32.sin(i.to_f32() * 0.3) * 1.2)
+        v.push(std.f32.cos(i.to_f32() * 0.2) * 1.2)
+    }
+    c32.append_kv(0, 0, k, v)
+    c8.append_kv(0, 0, k, v)
+    c4.append_kv(0, 0, k, v)
+
+    let b32 = c32.kv_allocated_bytes()
+    let b8 = c8.kv_allocated_bytes()
+    let b4 = c4.kv_allocated_bytes()
+    assert b8 * 3 < b32
+    assert b4 * 6 < b32
+
+    let kt: Vec<f32> = []
+    let vt: Vec<f32> = []
+    for _i in 0..n_kv {
+        kt.push(0.0)
+        vt.push(0.0)
+    }
+    let ko: Vec<f32> = []
+    let vo: Vec<f32> = []
+    for _i in 0..cfg.head_dim {
+        ko.push(0.0)
+        vo.push(0.0)
+    }
+    c8.read_head_window(0, 0, 0, 1, mut kt, mut vt, mut ko, mut vo)
+    assert approx_eq(ko[0], k[0], 0.03)
+    assert approx_eq(vo[0], v[0], 0.03)
+
+    c4.read_head_window(0, 0, 0, 1, mut kt, mut vt, mut ko, mut vo)
+    assert approx_eq(ko[0], k[0], 0.35)
+    assert approx_eq(vo[0], v[0], 0.35)
+}
+
+fn run_expert_cache_lru_test() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_ecache_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("experts.bin")?
+    // Create 2 layers x 4 experts, each gate_up=16B, down=16B -> slab=32B
+    let blob: Vec<u8> = []
+    for l in 0..2u64 {
+        for e in 0..4u64 {
+            let tag = (l * 10 + e).to_u8()
+            for _i in 0..32u64 {
+                blob.push(tag)
+            }
+        }
+    }
+    std.sys.Fs.write(path, blob)?
+
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let layers: Vec<LayerExpertDesc> = [
+        LayerExpertDesc {
+            layer_idx: 0,
+            is_loop_core: false,
+            gate_up_abs_off: 0,
+            gate_up_stride_bytes: 32,
+            gate_up_ty: GgmlType.F32,
+            gate_up_cols: 8,
+            down_abs_off: 16,
+            down_stride_bytes: 0,
+            down_ty: GgmlType.F32,
+            down_cols: 0,
+        },
+        LayerExpertDesc {
+            layer_idx: 1,
+            is_loop_core: true,
+            gate_up_abs_off: 128,
+            gate_up_stride_bytes: 32,
+            gate_up_ty: GgmlType.F32,
+            gate_up_cols: 8,
+            down_abs_off: 144,
+            down_stride_bytes: 0,
+            down_ty: GgmlType.F32,
+            down_cols: 0,
+        },
+    ]
+
+    // Strict budget: 64 bytes -> fits at most 2 experts!
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let ec = expert_cache_new(layers, 64)
+
+    let i0 = ec.ensure_expert(fd, 0, 0)?
+    if ec.slabs[i0].gate_up_bytes[0] != 0 {
+        return false
+    }
+    let i1 = ec.ensure_expert(fd, 1, 2)?
+    if ec.slabs[i1].gate_up_bytes[0] != 12 || ec.resident_bytes != 64 {
+        return false
+    }
+
+    // Hit on (1, 2)
+    let _ih = ec.ensure_expert(fd, 1, 2)?
+    if ec.hits != 1 || ec.misses != 2 {
+        return false
+    }
+
+    // Loading (0, 1) must evict non-loop-core (0, 0), NOT loop-core (1, 2)!
+    let i2 = ec.ensure_expert(fd, 0, 1)?
+    if ec.slabs[i2].gate_up_bytes[0] != 1 || ec.evictions != 1 || ec.resident_bytes > 64 {
+        return false
+    }
+    if !ec.key_to_idx.contains(expert_key(1, 2)) {
+        return false
+    }
+
+    // Budget smaller than a single slab MUST fail cleanly instead of exceeding max_bytes
+    let ec_tiny = expert_cache_new(layers, 16)
+    let rejected = try {
+        let _ = ec_tiny.ensure_expert(fd, 0, 0)?
+        false
+    } catch {
+        GgufError { .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+    rejected
+}
+
+test "expert cache lru eviction and loop core priority" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_expert_cache_lru_test()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}

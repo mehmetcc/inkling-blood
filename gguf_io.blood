@@ -1,0 +1,665 @@
+namespace inkling
+
+/// Error returned by GGUF parsing/loading.
+pub struct GgufError {
+    pub msg: str
+}
+
+/// GGUF metadata value types (spec v3).
+pub const GGUF_MAGIC: u32 = 0x46554747
+pub const GGUF_TYPE_UINT8: u32 = 0
+pub const GGUF_TYPE_INT8: u32 = 1
+pub const GGUF_TYPE_UINT16: u32 = 2
+pub const GGUF_TYPE_INT16: u32 = 3
+pub const GGUF_TYPE_UINT32: u32 = 4
+pub const GGUF_TYPE_INT32: u32 = 5
+pub const GGUF_TYPE_FLOAT32: u32 = 6
+pub const GGUF_TYPE_BOOL: u32 = 7
+pub const GGUF_TYPE_STRING: u32 = 8
+pub const GGUF_TYPE_ARRAY: u32 = 9
+pub const GGUF_TYPE_UINT64: u32 = 10
+pub const GGUF_TYPE_INT64: u32 = 11
+pub const GGUF_TYPE_FLOAT64: u32 = 12
+
+/// Parsed GGUF metadata value.
+pub enum MetaVal {
+    U64(u64),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Bool(bool),
+    Str(str),
+    BoolArr(Vec<bool>),
+    StrArr(Vec<str>),
+    Other,
+}
+
+/// Tensor metadata entry pointing to an absolute byte offset in the GGUF file.
+pub struct TensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ty: GgmlType
+    pub raw_ty_id: u32
+    pub rel_offset: u64
+    pub abs_offset: u64
+    pub n_elems: u64
+    pub byte_len: u64
+}
+
+/// Streaming GGUF v3 index: parses only the header, metadata KV table, and tensor
+/// directory. Tensor payloads are NEVER loaded eagerly—callers read exact byte
+/// ranges via `std.sys.Fs.read_exact_at` on demand.
+pub struct GgufIndex {
+    pub path: str
+    pub version: u32
+    pub alignment: u64
+    pub data_offset: u64
+    pub file_size: u64
+    pub meta: Map<str, MetaVal>
+    pub tensors: Map<str, TensorInfo>
+    pub tensor_order: Vec<str>
+}
+
+fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return v
+    }
+    let rem = v % align
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+fn tensor_byte_len(ty: GgmlType, dims: [u64]) -> u64 {
+    if dims.len() == 0 {
+        return 0
+    }
+    let n_cols = dims[0]
+    let rows: u64 = 1
+    for i in 1..dims.len() {
+        rows *= dims[i]
+    }
+    rows * ggml_row_bytes(ty, n_cols)
+}
+
+/// Stateful streaming byte cursor over a GGUF file descriptor.
+struct StreamCursor {
+    fd: std.os.Fd
+    pos: u64
+    buf: Vec<u8>
+    buf_start: u64
+    buf_len: u64
+    file_size: u64
+}
+
+fn cursor_new(move fd: std.os.Fd, file_size: u64) -> StreamCursor {
+    StreamCursor {
+        fd: move fd,
+        pos: 0,
+        buf: [],
+        buf_start: 0,
+        buf_len: 0,
+        file_size: file_size,
+    }
+}
+
+fn cursor_close(move c: StreamCursor) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move c.fd)
+}
+
+fn cursor_read_bytes(mut c: StreamCursor, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    if c.pos + n > c.file_size {
+        fail GgufError { msg: "unexpected EOF in GGUF header" }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let rem = n
+    let cur_pos = c.pos
+    while rem > 0 {
+        let in_buf = cur_pos >= c.buf_start && cur_pos < c.buf_start + c.buf_len
+        if !in_buf {
+            let chunk: u64 = 65536
+            let want = if c.file_size - cur_pos < chunk { c.file_size - cur_pos } else { chunk }
+            c.buf = std.sys.Fs.read_exact_at(c.fd, cur_pos, want)?
+            c.buf_start = cur_pos
+            c.buf_len = want
+        }
+        let off = cur_pos - c.buf_start
+        let avail = c.buf_len - off
+        let take = if rem < avail { rem } else { avail }
+        for i in 0..take {
+            out.push(c.buf[off + i])
+        }
+        cur_pos += take
+        rem -= take
+    }
+    c.pos = cur_pos
+    out
+}
+
+fn cursor_read_u8(mut c: StreamCursor) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let b = cursor_read_bytes(mut c, 1)?
+    b[0]
+}
+
+fn cursor_read_u16(mut c: StreamCursor) -> u16 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let b = cursor_read_bytes(mut c, 2)?
+    read_u16_le(b, 0)
+}
+
+fn cursor_read_u32(mut c: StreamCursor) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let b = cursor_read_bytes(mut c, 4)?
+    read_u32_le(b, 0)
+}
+
+fn cursor_read_u64(mut c: StreamCursor) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let b = cursor_read_bytes(mut c, 8)?
+    read_u64_le(b, 0)
+}
+
+fn cursor_read_f32(mut c: StreamCursor) -> f32 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    std.f32.from_bits(cursor_read_u32(mut c)?)
+}
+
+fn cursor_read_f64(mut c: StreamCursor) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    std.f64.from_bits(cursor_read_u64(mut c)?)
+}
+
+fn cursor_read_string(mut c: StreamCursor) -> str needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let len = cursor_read_u64(mut c)?
+    if len == 0 {
+        return ""
+    }
+    let bytes = cursor_read_bytes(mut c, len)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail GgufError { msg: "invalid UTF-8 string in GGUF metadata" },
+    }
+}
+
+fn cursor_skip(mut c: StreamCursor, n: u64) fails { GgufError } {
+    if c.pos + n > c.file_size {
+        fail GgufError { msg: "unexpected EOF skipping GGUF bytes" }
+    }
+    c.pos += n
+}
+
+fn read_meta_val(mut c: StreamCursor, ty: u32, key: str) -> MetaVal needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    match ty {
+        0 => MetaVal.U64(cursor_read_u8(mut c)?.to_u64()),
+        1 => {
+            let v = cursor_read_u8(mut c)?.to_i64()
+            MetaVal.I64(if v >= 128 { v - 256 } else { v })
+        },
+        2 => MetaVal.U64(cursor_read_u16(mut c)?.to_u64()),
+        3 => {
+            let v = cursor_read_u16(mut c)?.to_i64()
+            MetaVal.I64(if v >= 32768 { v - 65536 } else { v })
+        },
+        4 => MetaVal.U64(cursor_read_u32(mut c)?.to_u64()),
+        5 => {
+            let v = cursor_read_u32(mut c)?.to_i64()
+            MetaVal.I64(if v >= 2147483648 { v - 4294967296 } else { v })
+        },
+        6 => MetaVal.F32(cursor_read_f32(mut c)?),
+        7 => MetaVal.Bool(cursor_read_u8(mut c)? != 0),
+        8 => MetaVal.Str(cursor_read_string(mut c)?),
+        10 => MetaVal.U64(cursor_read_u64(mut c)?),
+        11 => MetaVal.I64(cursor_read_u64(mut c)?.to_i64()),
+        12 => MetaVal.F64(cursor_read_f64(mut c)?),
+        9 => {
+            let elem_ty = cursor_read_u32(mut c)?
+            let count = cursor_read_u64(mut c)?
+            if elem_ty == GGUF_TYPE_BOOL {
+                let arr: Vec<bool> = Vec.with_capacity<bool>(count)
+                for _i in 0..count {
+                    arr.push(cursor_read_u8(mut c)? != 0)
+                }
+                MetaVal.BoolArr(move arr)
+            } else if elem_ty == GGUF_TYPE_STRING && key == "tokenizer.ggml.tokens" {
+                let arr: Vec<str> = Vec.with_capacity<str>(count)
+                for _i in 0..count {
+                    arr.push(cursor_read_string(mut c)?)
+                }
+                MetaVal.StrArr(move arr)
+            } else if elem_ty == GGUF_TYPE_STRING && key == "tokenizer.ggml.merges" {
+                let arr: Vec<str> = Vec.with_capacity<str>(count)
+                for _i in 0..count {
+                    arr.push(cursor_read_string(mut c)?)
+                }
+                MetaVal.StrArr(move arr)
+            } else {
+                // Skip unneeded arrays (e.g. token types/scores) without allocating
+                for _i in 0..count {
+                    match elem_ty {
+                        0 => cursor_skip(mut c, 1)?,
+                        1 => cursor_skip(mut c, 1)?,
+                        7 => cursor_skip(mut c, 1)?,
+                        2 => cursor_skip(mut c, 2)?,
+                        3 => cursor_skip(mut c, 2)?,
+                        4 => cursor_skip(mut c, 4)?,
+                        5 => cursor_skip(mut c, 4)?,
+                        6 => cursor_skip(mut c, 4)?,
+                        10 => cursor_skip(mut c, 8)?,
+                        11 => cursor_skip(mut c, 8)?,
+                        12 => cursor_skip(mut c, 8)?,
+                        8 => {
+                            let sl = cursor_read_u64(mut c)?
+                            cursor_skip(mut c, sl)?
+                        },
+                        _ => fail GgufError { msg: "unsupported GGUF array element type" },
+                    }
+                }
+                MetaVal.Other
+            }
+        },
+        _ => fail GgufError { msg: "unsupported GGUF metadata value type" },
+    }
+}
+
+/// Open and index a GGUF file from disk using streaming header reads only.
+/// Uses `stat_fd` on the opened descriptor so symlinks report the target size.
+pub fn gguf_open(path: str) -> GgufIndex needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    let file_size = st.len
+    let c = cursor_new(move fd, file_size)
+    defer {
+        cursor_close(move c)
+    }
+
+    let magic = cursor_read_u32(mut c)?
+    if magic != GGUF_MAGIC {
+        fail GgufError { msg: "invalid GGUF magic header" }
+    }
+    let version = cursor_read_u32(mut c)?
+    if version < 2 || version > 3 {
+        fail GgufError { msg: "unsupported GGUF version (expected 2 or 3)" }
+    }
+    let n_tensors = cursor_read_u64(mut c)?
+    let n_kv = cursor_read_u64(mut c)?
+
+    let meta: Map<str, MetaVal> = Map.new()
+    for _i in 0..n_kv {
+        let key = cursor_read_string(mut c)?
+        let val_ty = cursor_read_u32(mut c)?
+        let val = read_meta_val(mut c, val_ty, key)?
+        meta.insert(move key, move val)
+    }
+
+    let alignment: u64 = 32
+    if meta.get_view("general.alignment") is .Some(v) {
+        match v {
+            MetaVal.U64(a) => {
+                if a > 0 {
+                    alignment = a
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let raw_names: Vec<str> = Vec.with_capacity<str>(n_tensors)
+    let raw_dims: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n_tensors)
+    let raw_tys: Vec<GgmlType> = Vec.with_capacity<GgmlType>(n_tensors)
+    let raw_ty_ids: Vec<u32> = Vec.with_capacity<u32>(n_tensors)
+    let raw_offs: Vec<u64> = Vec.with_capacity<u64>(n_tensors)
+
+    for _i in 0..n_tensors {
+        let name = cursor_read_string(mut c)?
+        let n_dims = cursor_read_u32(mut c)?.to_u64()
+        let dims: Vec<u64> = Vec.with_capacity<u64>(n_dims)
+        for _d in 0..n_dims {
+            dims.push(cursor_read_u64(mut c)?)
+        }
+        let ty_u32 = cursor_read_u32(mut c)?
+        let rel_off = cursor_read_u64(mut c)?
+        raw_names.push(move name)
+        raw_dims.push(move dims)
+        raw_tys.push(ggml_type_from_u32(ty_u32))
+        raw_ty_ids.push(ty_u32)
+        raw_offs.push(rel_off)
+    }
+
+    let data_offset = align_up(c.pos, alignment)
+
+    let tensors: Map<str, TensorInfo> = Map.new()
+    let order: Vec<str> = Vec.with_capacity<str>(n_tensors)
+    for i in 0..n_tensors {
+        let name = raw_names[i].clone()
+        let dims = raw_dims[i].clone()
+        let ty = raw_tys[i]
+        let raw_ty_id = raw_ty_ids[i]
+        let rel_off = raw_offs[i]
+        let n_elems: u64 = if dims.len() == 0 { 0 } else { 1 }
+        for d in 0..dims.len() {
+            n_elems *= dims[d]
+        }
+        let bl = tensor_byte_len(ty, dims)
+        let abs_off = data_offset + rel_off
+        order.push(name.clone())
+        tensors.insert(name.clone(), TensorInfo {
+            name: move name,
+            dims: move dims,
+            ty: ty,
+            raw_ty_id: raw_ty_id,
+            rel_offset: rel_off,
+            abs_offset: abs_off,
+            n_elems: n_elems,
+            byte_len: bl,
+        })
+    }
+
+    GgufIndex {
+        path: path.clone(),
+        version: version,
+        alignment: alignment,
+        data_offset: data_offset,
+        file_size: file_size,
+        meta: move meta,
+        tensors: move tensors,
+        tensor_order: move order,
+    }
+}
+
+// Metadata helpers
+pub fn GgufIndex.get_str(idx: GgufIndex, key: str) -> Option<str> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.Str(s) => return .Some(s.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn GgufIndex.get_u64(idx: GgufIndex, key: str) -> Option<u64> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.U64(x) => return .Some(x),
+            MetaVal.I64(x) => {
+                if x >= 0 {
+                    return .Some(x.to_u64())
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn GgufIndex.get_f32(idx: GgufIndex, key: str) -> Option<f32> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.F32(x) => return .Some(x),
+            MetaVal.F64(x) => return .Some(x.to_f32()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn GgufIndex.get_bool(idx: GgufIndex, key: str) -> Option<bool> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.Bool(b) => return .Some(b),
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn GgufIndex.get_bool_arr(idx: GgufIndex, key: str) -> Option<Vec<bool>> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.BoolArr(a) => return .Some(a.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn GgufIndex.get_str_arr(idx: GgufIndex, key: str) -> Option<Vec<str>> {
+    if idx.meta.get_view(key) is .Some(v) {
+        match v {
+            MetaVal.StrArr(a) => return .Some(a.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn meta_req_u64(idx: GgufIndex, key: str) -> u64 fails { GgufError } {
+    if idx.get_u64(key) is .Some(v) {
+        v
+    } else {
+        fail GgufError { msg: "missing required GGUF uint key: $key" }
+    }
+}
+
+fn meta_req_f32(idx: GgufIndex, key: str) -> f32 fails { GgufError } {
+    if idx.get_f32(key) is .Some(v) {
+        v
+    } else {
+        fail GgufError { msg: "missing required GGUF float key: $key" }
+    }
+}
+
+/// Extract an `InklingConfig` from a parsed `GgufIndex`.
+pub fn parse_inkling_config(idx: GgufIndex) -> InklingConfig fails { GgufError } {
+    let arch = idx.get_str("general.architecture") ?? ""
+    if arch != "inkling2_loop" && arch != "inkling2" {
+        fail GgufError { msg: "unsupported architecture '$arch' (expected inkling2_loop or inkling2)" }
+    }
+    let prefix = arch.clone()
+    let n_embd = meta_req_u64(idx, "$prefix.embedding_length")?
+    let n_phys = meta_req_u64(idx, "$prefix.block_count")?
+    let n_head = meta_req_u64(idx, "$prefix.attention.head_count")?
+    let n_head_kv = meta_req_u64(idx, "$prefix.attention.head_count_kv")?
+    let head_dim = meta_req_u64(idx, "$prefix.attention.key_length")?
+    let n_relative = meta_req_u64(idx, "$prefix.attention.relative_length")?
+    let n_relative_extent = meta_req_u64(idx, "$prefix.attention.relative_extent")?
+    let qk_clip = meta_req_f32(idx, "$prefix.attention.qk_clip")?
+    let rel_clip = meta_req_f32(idx, "$prefix.attention.relative_clip")?
+    let rms_norm_eps = meta_req_f32(idx, "$prefix.attention.layer_norm_rms_epsilon")?
+    let log_scale_floor = meta_req_u64(idx, "$prefix.attention.log_scale_floor")?
+    let log_scale_alpha = meta_req_f32(idx, "$prefix.attention.log_scale_alpha")?
+    let attn_res_block_size = meta_req_u64(idx, "$prefix.attn_res.block_size")?
+    let n_shortconv_l_cache = meta_req_u64(idx, "$prefix.shortconv.l_cache")?
+    let vocab_padded = meta_req_u64(idx, "$prefix.vocab_size")?
+    let vocab_unpadded = meta_req_u64(idx, "$prefix.vocab_size_unpadded")?
+    let n_experts = meta_req_u64(idx, "$prefix.expert_count")?
+    let n_expert_used = meta_req_u64(idx, "$prefix.expert_used_count")?
+    let n_ff_exp = meta_req_u64(idx, "$prefix.expert_feed_forward_length")?
+    let situ_beta = meta_req_f32(idx, "$prefix.activation.situ_beta")?
+    let situ_linear_beta = meta_req_f32(idx, "$prefix.activation.situ_linear_beta")?
+    let expert_weights_scale = idx.get_f32("$prefix.expert_weights_scale") ?? 1.0
+    let final_logit_softcap = idx.get_f32("$prefix.final_logit_softcapping") ?? 0.0
+    let sliding_window = meta_req_u64(idx, "$prefix.attention.sliding_window")?
+    let swa_opt = idx.get_bool_arr("$prefix.attention.sliding_window_pattern")
+    let .Some(swa_pattern) = swa_opt else {
+        fail GgufError { msg: "missing $prefix.attention.sliding_window_pattern" }
+    }
+
+    let loop_cfg = if arch == "inkling2_loop" {
+        let cs = meta_req_u64(idx, "$prefix.loop.start")?
+        let ce = meta_req_u64(idx, "$prefix.loop.end")?
+        let np = meta_req_u64(idx, "$prefix.loop.count")?
+        let gr = meta_req_u64(idx, "$prefix.loop.gate_rank")?
+        let varying = idx.get_bool("$prefix.loop.varying") ?? false
+        LoopConfig {
+            enabled: true,
+            core_start: cs,
+            core_end: ce,
+            n_passes: np,
+            gate_rank: gr,
+            varying: varying,
+        }
+    } else {
+        loop_config_none()
+    }
+
+    let cfg = InklingConfig {
+        arch: move arch,
+        n_embd: n_embd,
+        n_phys: n_phys,
+        n_head: n_head,
+        n_head_kv: n_head_kv,
+        head_dim: head_dim,
+        n_relative: n_relative,
+        n_relative_extent: n_relative_extent,
+        qk_clip: qk_clip,
+        rel_clip: rel_clip,
+        rms_norm_eps: rms_norm_eps,
+        log_scale_floor: log_scale_floor,
+        log_scale_alpha: log_scale_alpha,
+        attn_res_block_size: attn_res_block_size,
+        n_shortconv_l_cache: n_shortconv_l_cache,
+        vocab_size_padded: vocab_padded,
+        vocab_size_unpadded: vocab_unpadded,
+        n_experts: n_experts,
+        n_expert_used: n_expert_used,
+        n_ff_exp: n_ff_exp,
+        situ_beta: situ_beta,
+        situ_linear_beta: situ_linear_beta,
+        expert_weights_scale: expert_weights_scale,
+        final_logit_softcap: final_logit_softcap,
+        sliding_window: sliding_window,
+        is_swa_pattern: move swa_pattern,
+        loop_cfg: loop_cfg,
+    }
+    match cfg.validate() {
+        .Ok(_) => cfg,
+        .Err(msg) => fail GgufError { msg: move msg },
+    }
+}
+
+/// Read an entire tensor's raw bytes from disk using exact offset.
+pub fn gguf_read_tensor(fd: std.os.Fd, info: TensorInfo) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_exact_at(fd, info.abs_offset, info.byte_len)?
+}
+
+// ============================================================================
+// Minimal GGUF v3 writer (used for synthetic test models and `inkling selftest`)
+// ============================================================================
+
+pub struct GgufWriterKv {
+    pub key: str
+    pub val: MetaVal
+}
+
+pub struct GgufWriterTensor {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ty: GgmlType
+    pub data: Vec<u8>
+}
+
+fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn push_gguf_kv(mut b: std.bytes.Bytes, kv: GgufWriterKv) {
+    push_gguf_str(mut b, kv.key)
+    match kv.val {
+        MetaVal.U64(v) => {
+            b.push_u32_le(GGUF_TYPE_UINT64)
+            b.push_u64_le(v)
+        },
+        MetaVal.I64(v) => {
+            b.push_u32_le(GGUF_TYPE_INT64)
+            b.push_u64_le(v.to_u64())
+        },
+        MetaVal.F32(v) => {
+            b.push_u32_le(GGUF_TYPE_FLOAT32)
+            b.push_u32_le(std.f32.to_bits(v))
+        },
+        MetaVal.F64(v) => {
+            b.push_u32_le(GGUF_TYPE_FLOAT64)
+            b.push_u64_le(std.f64.to_bits(v))
+        },
+        MetaVal.Bool(v) => {
+            b.push_u32_le(GGUF_TYPE_BOOL)
+            b.push_byte(if v { 1 } else { 0 })
+        },
+        MetaVal.Str(s) => {
+            b.push_u32_le(GGUF_TYPE_STRING)
+            push_gguf_str(mut b, s)
+        },
+        MetaVal.BoolArr(arr) => {
+            b.push_u32_le(GGUF_TYPE_ARRAY)
+            b.push_u32_le(GGUF_TYPE_BOOL)
+            b.push_u64_le(arr.len())
+            for i in 0..arr.len() {
+                b.push_byte(if arr[i] { 1 } else { 0 })
+            }
+        },
+        MetaVal.StrArr(arr) => {
+            b.push_u32_le(GGUF_TYPE_ARRAY)
+            b.push_u32_le(GGUF_TYPE_STRING)
+            b.push_u64_le(arr.len())
+            for i in 0..arr.len() {
+                push_gguf_str(mut b, arr[i])
+            }
+        },
+        MetaVal.Other => {
+            b.push_u32_le(GGUF_TYPE_UINT8)
+            b.push_byte(0)
+        },
+    }
+}
+
+/// Write a valid, 32-byte-aligned GGUF v3 file to `path`.
+pub fn gguf_write_file(path: str, kvs: Vec<GgufWriterKv>, tensors: Vec<GgufWriterTensor>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let align: u64 = 32
+    b.push_u32_le(GGUF_MAGIC)
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(kvs.len())
+
+    for i in 0..kvs.len() {
+        push_gguf_kv(mut b, kvs[i].clone())
+    }
+
+    let rel: u64 = 0
+    for i in 0..tensors.len() {
+        let t = tensors.get_view(i)
+        match t {
+            .Some(tv) => {
+                push_gguf_str(mut b, tv.name)
+                b.push_u32_le(tv.dims.len().to_u32())
+                for d in 0..tv.dims.len() {
+                    b.push_u64_le(tv.dims[d])
+                }
+                b.push_u32_le(ggml_type_to_u32(tv.ty))
+                b.push_u64_le(rel)
+                rel = align_up(rel + tv.data.len(), align)
+            },
+            .None => {},
+        }
+    }
+
+    let padded_hdr = align_up(b.len(), align)
+    while b.len() < padded_hdr {
+        b.push_byte(0)
+    }
+
+    for i in 0..tensors.len() {
+        let t = tensors.get_view(i)
+        match t {
+            .Some(tv) => {
+                b.push_bytes(tv.data)
+                let target = align_up(b.len() - padded_hdr, align) + padded_hdr
+                while b.len() < target {
+                    b.push_byte(0)
+                }
+            },
+            .None => {},
+        }
+    }
+
+    std.sys.Fs.write_atomic(path, b.view_of())?
+}

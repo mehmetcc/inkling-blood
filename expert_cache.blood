@@ -1,0 +1,260 @@
+namespace inkling
+
+/// File-backed descriptor for one physical layer's MoE expert matrices.
+@derive(Copy)
+pub struct LayerExpertDesc {
+    pub layer_idx: u64
+    pub is_loop_core: bool
+    pub gate_up_abs_off: u64
+    pub gate_up_stride_bytes: u64
+    pub gate_up_ty: GgmlType
+    pub gate_up_cols: u64
+    pub down_abs_off: u64
+    pub down_stride_bytes: u64
+    pub down_ty: GgmlType
+    pub down_cols: u64
+}
+
+/// One resident MoE expert loaded in RAM (and optionally pinned in a Metal buffer).
+pub struct ExpertSlab {
+    pub key: u64
+    pub layer_idx: u64
+    pub expert_id: u64
+    pub is_loop_core: bool
+    pub gate_up_bytes: Vec<u8>
+    pub down_bytes: Vec<u8>
+    pub gate_up_mtl: u64
+    pub down_mtl: u64
+    pub byte_len: u64
+    pub last_used: u64
+}
+
+/// Snapshot of cache hit/miss/eviction telemetry.
+@derive(Copy)
+pub struct ExpertCacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub bytes_read: u64
+    pub resident_bytes: u64
+    pub resident_count: u64
+    pub max_bytes: u64
+}
+
+/// NVMe/SSD-backed MoE expert LRU cache with strict byte budget and loop-core priority.
+/// Keeps attention/norms/routers/conv weights pinned in RAM while streaming only the
+/// active top-k experts per layer from the GGUF file descriptor using `read_exact_at`.
+/// When `use_metal` is enabled, each resident slab registers persistent `MTLBuffer`
+/// handles on miss and releases them immediately on eviction.
+pub struct ExpertCache {
+    pub layers: Vec<LayerExpertDesc>
+    pub slabs: Vec<ExpertSlab>
+    pub key_to_idx: Map<u64, u64>
+    pub max_bytes: u64
+    pub min_slab_bytes: u64
+    pub resident_bytes: u64
+    pub use_metal: bool
+    pub clock: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub bytes_read: u64
+}
+
+fn expert_key(layer_idx: u64, expert_id: u64) -> u64 {
+    (layer_idx << 32) | expert_id
+}
+
+pub fn expert_cache_new(
+    layers: Vec<LayerExpertDesc>,
+    max_bytes: u64,
+) -> ExpertCache {
+    let min_slab: u64 = 0
+    for i in 0..layers.len() {
+        let sb = layers[i].gate_up_stride_bytes + layers[i].down_stride_bytes
+        if sb > min_slab {
+            min_slab = sb
+        }
+    }
+    ExpertCache {
+        layers: layers.clone(),
+        slabs: [],
+        key_to_idx: Map.new(),
+        max_bytes: max_bytes,
+        min_slab_bytes: min_slab,
+        resident_bytes: 0,
+        use_metal: false,
+        clock: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        bytes_read: 0,
+    }
+}
+
+pub fn expert_cache_new_with_metal(
+    layers: Vec<LayerExpertDesc>,
+    max_bytes: u64,
+    use_metal: bool,
+) -> ExpertCache {
+    let ec = expert_cache_new(layers, max_bytes)
+    ec.use_metal = use_metal
+    ec
+}
+
+/// Release all persistent Metal buffers held by resident expert slabs.
+pub fn ExpertCache.release_metal(mut cache: ExpertCache) needs { MetalHost } {
+    for s in mut cache.slabs {
+        metal_release_buffer(s.gate_up_mtl)
+        metal_release_buffer(s.down_mtl)
+        s.gate_up_mtl = 0
+        s.down_mtl = 0
+    }
+}
+
+pub fn ExpertCache.stats(cache: ExpertCache) -> ExpertCacheStats {
+    ExpertCacheStats {
+        hits: cache.hits,
+        misses: cache.misses,
+        evictions: cache.evictions,
+        bytes_read: cache.bytes_read,
+        resident_bytes: cache.resident_bytes,
+        resident_count: cache.slabs.len(),
+        max_bytes: cache.max_bytes,
+    }
+}
+
+fn pick_victim(slabs: [ExpertSlab], protect_key: u64) -> Option<u64> {
+    if slabs.len() == 0 {
+        return .None
+    }
+    let found_non_core = false
+    let victim_non_core: u64 = 0
+    let best_non_core_age: u64 = std.u64.MAX
+
+    let found_any = false
+    let victim_any: u64 = 0
+    let best_any_age: u64 = std.u64.MAX
+
+    for i in 0..slabs.len() {
+        let s = slabs[i]
+        if s.key == protect_key {
+            continue
+        }
+        if !s.is_loop_core && (!found_non_core || s.last_used < best_non_core_age) {
+            found_non_core = true
+            victim_non_core = i
+            best_non_core_age = s.last_used
+        }
+        if !found_any || s.last_used < best_any_age {
+            found_any = true
+            victim_any = i
+            best_any_age = s.last_used
+        }
+    }
+
+    if found_non_core {
+        .Some(victim_non_core)
+    } else if found_any {
+        .Some(victim_any)
+    } else {
+        .None
+    }
+}
+
+fn empty_slab() -> ExpertSlab {
+    ExpertSlab {
+        key: 0,
+        layer_idx: 0,
+        expert_id: 0,
+        is_loop_core: false,
+        gate_up_bytes: [],
+        down_bytes: [],
+        gate_up_mtl: 0,
+        down_mtl: 0,
+        byte_len: 0,
+        last_used: 0,
+    }
+}
+
+fn evict_index(mut cache: ExpertCache, idx: u64) needs { MetalHost } {
+    let last_idx = cache.slabs.len() - 1
+    let removed_key = cache.slabs[idx].key
+    let removed_bytes = cache.slabs[idx].byte_len
+    metal_release_buffer(cache.slabs[idx].gate_up_mtl)
+    metal_release_buffer(cache.slabs[idx].down_mtl)
+    let _ = cache.key_to_idx.remove(removed_key)
+
+    if idx != last_idx {
+        let swapped = cache.slabs.pop() ?? empty_slab()
+        let moved_key = swapped.key
+        cache.slabs[idx] = move swapped
+        cache.key_to_idx.insert(moved_key, idx)
+    } else {
+        let _ = cache.slabs.pop() ?? empty_slab()
+    }
+
+    if cache.resident_bytes >= removed_bytes {
+        cache.resident_bytes -= removed_bytes
+    } else {
+        cache.resident_bytes = 0
+    }
+    cache.evictions += 1
+}
+
+/// Ensure `(layer_idx, expert_id)` is resident in RAM, loading exact byte slices
+/// from disk on cache miss and evicting cold experts to stay strictly within `max_bytes`.
+/// Fails with `GgufError` if a single slab exceeds `max_bytes`.
+pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_idx: u64, expert_id: u64) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    cache.clock += 1
+    let tick = cache.clock
+    let k = expert_key(layer_idx, expert_id)
+
+    if cache.key_to_idx.lookup(k) is .Some(existing_idx) {
+        cache.slabs[existing_idx].last_used = tick
+        cache.hits += 1
+        return existing_idx
+    }
+
+    let desc = cache.layers[layer_idx]
+    let need_bytes = desc.gate_up_stride_bytes + desc.down_stride_bytes
+    if need_bytes > cache.max_bytes {
+        fail GgufError { msg: "expert cache budget (${cache.max_bytes} bytes) is smaller than one expert slab ($need_bytes bytes)" }
+    }
+
+    let gu_off = desc.gate_up_abs_off + expert_id * desc.gate_up_stride_bytes
+    let dn_off = desc.down_abs_off + expert_id * desc.down_stride_bytes
+
+    while cache.resident_bytes + need_bytes > cache.max_bytes && cache.slabs.len() > 0 {
+        if pick_victim(cache.slabs, k) is .Some(vidx) {
+            evict_index(mut cache, vidx)
+        } else {
+            break
+        }
+    }
+
+    let gu_raw = std.sys.Fs.read_exact_at(fd, gu_off, desc.gate_up_stride_bytes)?
+    let dn_raw = std.sys.Fs.read_exact_at(fd, dn_off, desc.down_stride_bytes)?
+    let gu_mtl = if cache.use_metal { metal_register_matrix(desc.gate_up_ty, gu_raw, desc.gate_up_cols) } else { 0 }
+    let dn_mtl = if cache.use_metal { metal_register_matrix(desc.down_ty, dn_raw, desc.down_cols) } else { 0 }
+
+    cache.misses += 1
+    cache.bytes_read += need_bytes
+    cache.resident_bytes += need_bytes
+
+    let new_idx = cache.slabs.len()
+    cache.slabs.push(ExpertSlab {
+        key: k,
+        layer_idx: layer_idx,
+        expert_id: expert_id,
+        is_loop_core: desc.is_loop_core,
+        gate_up_bytes: move gu_raw,
+        down_bytes: move dn_raw,
+        gate_up_mtl: gu_mtl,
+        down_mtl: dn_mtl,
+        byte_len: need_bytes,
+        last_used: tick,
+    })
+    cache.key_to_idx.insert(k, new_idx)
+    new_idx
+}

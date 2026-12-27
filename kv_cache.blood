@@ -1,0 +1,352 @@
+namespace inkling
+
+pub const KV_PAGE_TOKENS: u64 = 64
+
+/// Quantized row pack/unpack helpers for KV cache storage.
+fn pack_kv_vec(src: [f32], mode: KvQuantMode, mut dst: [u8]) {
+    let n = src.len()
+    match mode {
+        KvQuantMode.F32 => {
+            for i in 0..n {
+                write_f32_le(mut dst, i * 4, src[i])
+            }
+        },
+        KvQuantMode.F16 => {
+            for i in 0..n {
+                write_f16_le(mut dst, i * 2, src[i])
+            }
+        },
+        KvQuantMode.Q8_0 => {
+            let n_blocks = n / 32
+            if n_blocks > 0 {
+                quantize_q8_0(src[0..(n_blocks * 32)], mut dst)
+            }
+            let rem = n - n_blocks * 32
+            if rem > 0 {
+                // Zero-pad tail block
+                let tmp: Vec<f32> = []
+                for i in 0..32u64 {
+                    if i < rem {
+                        tmp.push(src[n_blocks * 32 + i])
+                    } else {
+                        tmp.push(0.0)
+                    }
+                }
+                quantize_q8_0(tmp, mut dst[(n_blocks * 34)..((n_blocks + 1) * 34)])
+            }
+        },
+        KvQuantMode.Q4_0 => {
+            let n_blocks = n / 32
+            if n_blocks > 0 {
+                quantize_q4_0(src[0..(n_blocks * 32)], mut dst)
+            }
+            let rem = n - n_blocks * 32
+            if rem > 0 {
+                let tmp: Vec<f32> = []
+                for i in 0..32u64 {
+                    if i < rem {
+                        tmp.push(src[n_blocks * 32 + i])
+                    } else {
+                        tmp.push(0.0)
+                    }
+                }
+                quantize_q4_0(tmp, mut dst[(n_blocks * 18)..((n_blocks + 1) * 18)])
+            }
+        },
+    }
+}
+
+fn unpack_kv_vec(src: [u8], mode: KvQuantMode, n: u64, mut dst: [f32]) {
+    match mode {
+        KvQuantMode.F32 => {
+            for i in 0..n {
+                dst[i] = read_f32_le(src, i * 4)
+            }
+        },
+        KvQuantMode.F16 => {
+            for i in 0..n {
+                dst[i] = read_f16_le(src, i * 2)
+            }
+        },
+        KvQuantMode.Q8_0 => {
+            let n_blocks = n / 32
+            if n_blocks > 0 {
+                dequantize_q8_0(src, mut dst[0..(n_blocks * 32)])
+            }
+            let rem = n - n_blocks * 32
+            if rem > 0 {
+                let tmp: Vec<f32> = []
+                for _i in 0..32u64 {
+                    tmp.push(0.0)
+                }
+                dequantize_q8_0(src[(n_blocks * 34)..((n_blocks + 1) * 34)], mut tmp)
+                for i in 0..rem {
+                    dst[n_blocks * 32 + i] = tmp[i]
+                }
+            }
+        },
+        KvQuantMode.Q4_0 => {
+            let n_blocks = n / 32
+            if n_blocks > 0 {
+                dequantize_q4_0(src, mut dst[0..(n_blocks * 32)])
+            }
+            let rem = n - n_blocks * 32
+            if rem > 0 {
+                let tmp: Vec<f32> = []
+                for _i in 0..32u64 {
+                    tmp.push(0.0)
+                }
+                dequantize_q4_0(src[(n_blocks * 18)..((n_blocks + 1) * 18)], mut tmp)
+                for i in 0..rem {
+                    dst[n_blocks * 32 + i] = tmp[i]
+                }
+            }
+        },
+    }
+}
+
+/// One fixed-size page of quantized K/V vectors for a full-attention layer.
+pub struct KvPage {
+    pub k_data: Vec<u8>
+    pub v_data: Vec<u8>
+}
+
+/// Per-logical-slot KV storage.
+/// - SWA slots use a fixed ring buffer of capacity `min(max_ctx, sliding_window)`.
+/// - Full-attention slots allocate `KvPage`s (64 tokens each) on demand.
+pub struct LayerKvSlot {
+    pub is_swa: bool
+    pub cap_tokens: u64
+    pub row_bytes: u64
+    pub n_kv: u64
+    pub len: u64
+    pub ring_k: Vec<u8>
+    pub ring_v: Vec<u8>
+    pub pages: Vec<KvPage>
+}
+
+/// Hybrid quantized KV cache + per-slot short-conv recurrent history for `inkling2_loop`.
+pub struct KvCache {
+    pub n_slots: u64
+    pub n_embd_kv: u64
+    pub n_head_kv: u64
+    pub head_dim: u64
+    pub sliding_window: u64
+    pub max_ctx: u64
+    pub mode: KvQuantMode
+    pub row_bytes: u64
+    pub slots: Vec<LayerKvSlot>
+    // Short-conv recurrent state: n_slots * n_sconv_channels * (n_conv - 1)
+    pub n_sconv_channels: u64
+    pub n_conv: u64
+    pub conv_state: Vec<f32>
+    pub conv_slot_stride: u64
+}
+
+fn make_zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+pub fn kv_cache_new(cfg: InklingConfig, max_ctx: u64, mode: KvQuantMode) -> KvCache {
+    let n_slots = cfg.n_slots()
+    let n_kv = cfg.n_embd_k_gqa()
+    let rb = kv_row_bytes(n_kv, mode)
+    let slots: Vec<LayerKvSlot> = Vec.with_capacity<LayerKvSlot>(n_slots)
+
+    for il in 0..n_slots {
+        let is_swa = cfg.is_swa_slot(il)
+        if is_swa {
+            let cap = if max_ctx < cfg.sliding_window { max_ctx } else { cfg.sliding_window }
+            let buf_bytes = cap * rb
+            slots.push(LayerKvSlot {
+                is_swa: true,
+                cap_tokens: cap,
+                row_bytes: rb,
+                n_kv: n_kv,
+                len: 0,
+                ring_k: make_zero_bytes(buf_bytes),
+                ring_v: make_zero_bytes(buf_bytes),
+                pages: [],
+            })
+        } else {
+            // Paged on-demand: starts with 0 bytes allocated!
+            slots.push(LayerKvSlot {
+                is_swa: false,
+                cap_tokens: max_ctx,
+                row_bytes: rb,
+                n_kv: n_kv,
+                len: 0,
+                ring_k: [],
+                ring_v: [],
+                pages: [],
+            })
+        }
+    }
+
+    let n_conv = cfg.n_shortconv_l_cache
+    let n_ch = cfg.n_sconv_channels()
+    let stride = n_ch * (n_conv - 1)
+    let conv_total = n_slots * stride
+    let conv_buf: Vec<f32> = Vec.with_capacity<f32>(conv_total)
+    for _i in 0..conv_total {
+        conv_buf.push(0.0)
+    }
+
+    KvCache {
+        n_slots: n_slots,
+        n_embd_kv: n_kv,
+        n_head_kv: cfg.n_head_kv,
+        head_dim: cfg.head_dim,
+        sliding_window: cfg.sliding_window,
+        max_ctx: max_ctx,
+        mode: mode,
+        row_bytes: rb,
+        slots: move slots,
+        n_sconv_channels: n_ch,
+        n_conv: n_conv,
+        conv_state: move conv_buf,
+        conv_slot_stride: stride,
+    }
+}
+
+/// Reset KV lengths and short-conv histories while keeping already-allocated buffers.
+pub fn KvCache.reset(mut cache: KvCache) {
+    for il in 0..cache.n_slots {
+        cache.slots[il].len = 0
+    }
+    for v in mut cache.conv_state {
+        v = 0.0
+    }
+}
+
+/// Total bytes currently allocated for K/V tensors across all slots.
+pub fn KvCache.kv_allocated_bytes(cache: KvCache) -> u64 {
+    let total: u64 = 0
+    for il in 0..cache.n_slots {
+        let s = cache.slots.get_view(il)
+        if s is .Some(sv) {
+            if sv.is_swa {
+                total += sv.ring_k.len() + sv.ring_v.len()
+            } else {
+                for p in 0..sv.pages.len() {
+                    if sv.pages.get_view(p) is .Some(pv) {
+                        total += pv.k_data.len() + pv.v_data.len()
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Total bytes allocated for short-conv recurrent history buffers.
+pub fn KvCache.conv_allocated_bytes(cache: KvCache) -> u64 {
+    cache.conv_state.len() * 4
+}
+
+/// Append one token's quantized K and V vectors `[n_embd_kv]` at position `pos` in slot `il`.
+pub fn KvCache.append_kv(mut cache: KvCache, il: u64, pos: u64, k_vec: [f32], v_vec: [f32]) {
+    let mode = cache.mode
+    let rb = cache.row_bytes
+    let s = cache.slots.get_view(il)
+    let is_swa = match s {
+        .Some(sv) => sv.is_swa,
+        .None => return,
+    }
+
+    if is_swa {
+        let cap = cache.slots[il].cap_tokens
+        if cap == 0 {
+            return
+        }
+        let ring_idx = pos % cap
+        let off = ring_idx * rb
+        pack_kv_vec(k_vec, mode, mut cache.slots[il].ring_k[off..(off + rb)])
+        pack_kv_vec(v_vec, mode, mut cache.slots[il].ring_v[off..(off + rb)])
+        if pos + 1 > cache.slots[il].len {
+            cache.slots[il].len = pos + 1
+        }
+    } else {
+        let page_idx = pos / KV_PAGE_TOKENS
+        let page_off = (pos % KV_PAGE_TOKENS) * rb
+        let page_bytes = KV_PAGE_TOKENS * rb
+        while cache.slots[il].pages.len() <= page_idx {
+            cache.slots[il].pages.push(KvPage {
+                k_data: make_zero_bytes(page_bytes),
+                v_data: make_zero_bytes(page_bytes),
+            })
+        }
+        pack_kv_vec(k_vec, mode, mut cache.slots[il].pages[page_idx].k_data[page_off..(page_off + rb)])
+        pack_kv_vec(v_vec, mode, mut cache.slots[il].pages[page_idx].v_data[page_off..(page_off + rb)])
+        if pos + 1 > cache.slots[il].len {
+            cache.slots[il].len = pos + 1
+        }
+    }
+}
+
+/// Return the inclusive start position visible to a query at `pos` for slot `il`.
+pub fn KvCache.window_start(cache: KvCache, il: u64, pos: u64) -> u64 {
+    if cache.slots[il].is_swa {
+        let cap = cache.slots[il].cap_tokens
+        if pos + 1 > cap {
+            pos + 1 - cap
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Dequantize a single KV head's history `[k_start..k_end)` into contiguous
+/// `k_out` and `v_out` buffers of length `>= (k_end - k_start) * head_dim`.
+/// `row_tmp` is a reusable scratch vector of length `>= n_embd_kv`.
+pub fn KvCache.read_head_window(
+    cache: KvCache,
+    il: u64,
+    kv_head: u64,
+    k_start: u64,
+    k_end: u64,
+    mut k_row_tmp: [f32],
+    mut v_row_tmp: [f32],
+    mut k_out: [f32],
+    mut v_out: [f32],
+) {
+    let mode = cache.mode
+    let rb = cache.row_bytes
+    let n_kv = cache.n_embd_kv
+    let hd = cache.head_dim
+    let h_off = kv_head * hd
+    let is_swa = cache.slots[il].is_swa
+    let cap = cache.slots[il].cap_tokens
+
+    let n_keys = k_end - k_start
+    for i in 0..n_keys {
+        let pos = k_start + i
+        if is_swa {
+            let ring_idx = pos % cap
+            let off = ring_idx * rb
+            unpack_kv_vec(cache.slots[il].ring_k[off..(off + rb)], mode, n_kv, mut k_row_tmp)
+            unpack_kv_vec(cache.slots[il].ring_v[off..(off + rb)], mode, n_kv, mut v_row_tmp)
+        } else {
+            let page_idx = pos / KV_PAGE_TOKENS
+            let page_off = (pos % KV_PAGE_TOKENS) * rb
+            unpack_kv_vec(cache.slots[il].pages[page_idx].k_data[page_off..(page_off + rb)], mode, n_kv, mut k_row_tmp)
+            unpack_kv_vec(cache.slots[il].pages[page_idx].v_data[page_off..(page_off + rb)], mode, n_kv, mut v_row_tmp)
+        }
+        let d_off = i * hd
+        for d in 0..hd {
+            k_out[d_off + d] = k_row_tmp[h_off + d]
+            v_out[d_off + d] = v_row_tmp[h_off + d]
+        }
+    }
+}
+
+/// Base offset into `conv_state` for logical slot `il` and channel offset `ch_off`.
+pub fn KvCache.conv_offset(cache: KvCache, il: u64, ch_off: u64) -> u64 {
+    il * cache.conv_slot_stride + ch_off * (cache.n_conv - 1)
+}

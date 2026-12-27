@@ -1,0 +1,407 @@
+namespace inkling
+
+// ============================================================================
+// Scalar activations (exact f32 implementations)
+// ============================================================================
+
+@inline
+pub fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0 {
+        let e = std.f32.exp(-x)
+        1.0 / (1.0 + e)
+    } else {
+        let e = std.f32.exp(x)
+        e / (1.0 + e)
+    }
+}
+
+@inline
+pub fn tanh_f32(x: f32) -> f32 {
+    if x > 10.0 {
+        return 1.0
+    }
+    if x < -10.0 {
+        return -1.0
+    }
+    let e2 = std.f32.exp(2.0 * x)
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
+/// Inkling 2 SiTU gated activation:
+/// `situ(gate, up) = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)`
+@inline
+pub fn situ_pair(gate: f32, up: f32, beta: f32, linear_beta: f32) -> f32 {
+    let g_cap = beta * tanh_f32(gate / beta)
+    let act = g_cap * sigmoid_f32(gate)
+    let u_cap = if linear_beta > 0.0 {
+        linear_beta * tanh_f32(up / linear_beta)
+    } else {
+        up
+    }
+    act * u_cap
+}
+
+/// Log-scaled position multiplier for full-attention layers:
+/// `tau(pos) = 1.0 + alpha * ln(max(1.0, (pos + 1) / floor))`
+@inline
+pub fn log_scale_tau(pos: u64, floor: u64, alpha: f32) -> f32 {
+    let ratio = (pos + 1).to_f32() / floor.to_f32()
+    if ratio <= 1.0 {
+        1.0
+    } else {
+        1.0 + alpha * std.f32.ln(ratio)
+    }
+}
+
+// ============================================================================
+// Normalization & Clipping
+// ============================================================================
+
+/// RMSNorm without learned weight (used for Value norm & AttnRes state norm).
+pub fn rms_norm_no_gamma(x: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let ss: f32 = 0.0
+    for i in 0..n {
+        ss = std.f32.fma(x[i], x[i], ss)
+    }
+    let inv = 1.0 / std.f32.sqrt(ss / n.to_f32() + eps)
+    for i in 0..n {
+        out[i] = x[i] * inv
+    }
+}
+
+/// RMSNorm with learned gamma vector.
+pub fn rms_norm(x: [f32], gamma: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let ss: f32 = 0.0
+    for i in 0..n {
+        ss = std.f32.fma(x[i], x[i], ss)
+    }
+    let inv = 1.0 / std.f32.sqrt(ss / n.to_f32() + eps)
+    for i in 0..n {
+        out[i] = x[i] * inv * gamma[i]
+    }
+}
+
+/// Inkling 2 L2 clip (in-place on a single head slice):
+/// Optionally multiplies by per-channel `scale`, then scales down so `||x||_2 <= threshold`.
+pub fn l2_clip_head(mut head: [f32], scale_opt: Option<[f32]>, threshold: f32) {
+    let n = head.len()
+    match scale_opt {
+        .Some(sc) => {
+            for i in 0..n {
+                head[i] = head[i] * sc[i]
+            }
+        },
+        .None => {},
+    }
+    let ss: f32 = 0.0
+    for i in 0..n {
+        ss = std.f32.fma(head[i], head[i], ss)
+    }
+    let norm = std.f32.sqrt(ss)
+    if norm > threshold {
+        let factor = threshold / norm
+        for i in 0..n {
+            head[i] = head[i] * factor
+        }
+    }
+}
+
+/// Softmax over `x[0..n]` in-place.
+pub fn softmax_inplace(mut x: [f32], n: u64) {
+    if n == 0 {
+        return
+    }
+    let mx = x[0]
+    for i in 1..n {
+        if x[i] > mx {
+            mx = x[i]
+        }
+    }
+    let s: f32 = 0.0
+    for i in 0..n {
+        let e = std.f32.exp(x[i] - mx)
+        x[i] = e
+        s += e
+    }
+    let inv = if s > 0.0 { 1.0 / s } else { 0.0 }
+    for i in 0..n {
+        x[i] = x[i] * inv
+    }
+}
+
+// ============================================================================
+// Inkling 2 Short Causal Convolution (static + optional dynamic per-head taps)
+// ============================================================================
+
+/// Apply a single-token step of Inkling 2's causal short convolution with residual.
+///
+/// - `cur`: current input vector `[n_channels]`
+/// - `static_w`: `[n_conv, n_channels]` (GGUF `{n_conv, n_channels}`, lag order oldest..newest)
+/// - `history`: mutable `[n_channels * (n_conv - 1)]` ring/shift buffer holding the
+///   last `n_conv - 1` inputs per channel (oldest at offset 0, newest at `n_conv - 2`).
+///   This function reads it and shifts `cur` in as the newest entry.
+/// - `dyn_taps`: optional `[n_heads * n_conv]` dynamic taps for full-attention K/V
+/// - `out`: output `[n_channels]`
+///
+/// Formula matches `llama.cpp`'s `inkling2.cpp`:
+/// `out = (cur + static_conv(x, w) + dynamic_conv_if_any) / sqrt((has_dyn ? 2 : 1) * n_conv + 1)`
+pub fn causal_short_conv_step(
+    cur: [f32],
+    static_w: [f32],
+    n_conv: u64,
+    mut history: [f32],
+    hist_off: u64,
+    dyn_taps_opt: Option<[f32]>,
+    n_heads: u64,
+    mut out: [f32],
+) {
+    let n_ch = cur.len()
+    let past_len = n_conv - 1
+    let has_dyn = match dyn_taps_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let norm_denom = std.f32.sqrt((((if has_dyn { 2u64 } else { 1u64 }) * n_conv) + 1).to_f32())
+    let inv_denom = 1.0 / norm_denom
+    let head_ch = if has_dyn && n_heads > 0 { n_ch / n_heads } else { 1 }
+
+    for ch in 0..n_ch {
+        let h_base = hist_off + ch * past_len
+        let w_base = ch * n_conv
+        let acc: f32 = 0.0
+
+        // Static conv: window = [history[0..past_len], cur[ch]]
+        for t in 0..past_len {
+            acc = std.f32.fma(history[h_base + t], static_w[w_base + t], acc)
+        }
+        acc = std.f32.fma(cur[ch], static_w[w_base + past_len], acc)
+
+        // Optional dynamic per-head taps: lag 0 = cur, lag 1 = newest past, ...
+        match dyn_taps_opt {
+            .Some(taps) => {
+                let h = ch / head_ch
+                let t_base = h * n_conv
+                // lag 0 -> cur[ch]
+                acc = std.f32.fma(cur[ch], taps[t_base], acc)
+                for lag in 1..n_conv {
+                    let h_idx = past_len - lag
+                    acc = std.f32.fma(history[h_base + h_idx], taps[t_base + lag], acc)
+                }
+            },
+            .None => {},
+        }
+
+        out[ch] = (cur[ch] + acc) * inv_denom
+
+        // Shift history left and store cur[ch] as newest
+        for t in 0..(past_len - 1) {
+            history[h_base + t] = history[h_base + t + 1]
+        }
+        if past_len > 0 {
+            history[h_base + past_len - 1] = cur[ch]
+        }
+    }
+}
+
+// ============================================================================
+// Block Attention Residuals (`mix`)
+// ============================================================================
+
+/// Compute depth-wise attention residual mixing over `[blocks..., cur]`.
+///
+/// Matches `llama.cpp` `inkling2::graph::mix`:
+/// - `states = [norm(blocks[n-1]), ..., norm(blocks[0]), norm(cur)]`
+/// - `scores[q, s] = softmax_s( dot(states[s], queries[q]) / sqrt(n_embd) )`
+/// - `out[q] = sum_s scores[q, s] * states[s]`
+///
+/// `queries` has shape `[n_queries * n_embd]`, `out` has shape `[n_queries * n_embd]`.
+/// `norm_scratch` must have length `>= (n_blocks + 1) * n_embd`.
+/// `score_scratch` must have length `>= n_blocks + 1`.
+pub fn attn_res_mix(
+    blocks: [f32],
+    n_blocks: u64,
+    cur: [f32],
+    n_embd: u64,
+    queries: [f32],
+    n_queries: u64,
+    eps: f32,
+    mut norm_scratch: [f32],
+    mut score_scratch: [f32],
+    mut out: [f32],
+) {
+    let n_states = n_blocks + 1
+    // Normalize each block in reverse order [b_{n-1}, ..., b_0] then cur
+    for i in 0..n_blocks {
+        let src_idx = n_blocks - 1 - i
+        let s_off = src_idx * n_embd
+        let d_off = i * n_embd
+        rms_norm_no_gamma(blocks[s_off..(s_off + n_embd)], eps, mut norm_scratch[d_off..(d_off + n_embd)])
+    }
+    let cur_off = n_blocks * n_embd
+    rms_norm_no_gamma(cur, eps, mut norm_scratch[cur_off..(cur_off + n_embd)])
+
+    let scale = 1.0 / std.f32.sqrt(n_embd.to_f32())
+    for q in 0..n_queries {
+        let q_off = q * n_embd
+        for s in 0..n_states {
+            let s_off = s * n_embd
+            let dot: f32 = 0.0
+            for d in 0..n_embd {
+                dot = std.f32.fma(norm_scratch[s_off + d], queries[q_off + d], dot)
+            }
+            score_scratch[s] = dot * scale
+        }
+        softmax_inplace(mut score_scratch, n_states)
+
+        let o_off = q * n_embd
+        for d in 0..n_embd {
+            out[o_off + d] = 0.0
+        }
+        for s in 0..n_states {
+            let w = score_scratch[s]
+            let s_off = s * n_embd
+            for d in 0..n_embd {
+                out[o_off + d] = std.f32.fma(w, norm_scratch[s_off + d], out[o_off + d])
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Cross-pass loop controller (`control`)
+// ============================================================================
+
+/// Mix a cross-pass message into a looped layer input:
+/// `gate = ctrl_down @ [rms_norm(cur); rms_norm(message)]`
+/// `gain = tanh(ctrl_gain @ gate)`
+/// `forget = tanh(ctrl_forget @ gate)`
+/// `out = (1 - forget) * cur + gain * message`
+pub fn loop_control(
+    cur: [f32],
+    message: [f32],
+    n_embd: u64,
+    rank: u64,
+    eps: f32,
+    ctrl_down: [f32],
+    ctrl_gain: [f32],
+    ctrl_forget: [f32],
+    mut cat_scratch: [f32],
+    mut gate_scratch: [f32],
+    mut out: [f32],
+) {
+    // Joint RMSNorm over [cur; message] as in llama.cpp `ggml_rms_norm(concat(cur, message))`
+    let ss: f32 = 0.0
+    for i in 0..n_embd {
+        ss = std.f32.fma(cur[i], cur[i], ss)
+        ss = std.f32.fma(message[i], message[i], ss)
+    }
+    let inv = 1.0 / std.f32.sqrt(ss / (2 * n_embd).to_f32() + eps)
+    for i in 0..n_embd {
+        cat_scratch[i] = cur[i] * inv
+        cat_scratch[n_embd + i] = message[i] * inv
+    }
+
+    // gate = ctrl_down @ cat_scratch   (shape: [rank, 2*n_embd])
+    let two_d = 2 * n_embd
+    for r in 0..rank {
+        let row_off = r * two_d
+        let acc: f32 = 0.0
+        for d in 0..two_d {
+            acc = std.f32.fma(ctrl_down[row_off + d], cat_scratch[d], acc)
+        }
+        gate_scratch[r] = acc
+    }
+
+    // gain & forget fused output
+    for d in 0..n_embd {
+        let row_off = d * rank
+        let g_acc: f32 = 0.0
+        let f_acc: f32 = 0.0
+        for r in 0..rank {
+            let gv = gate_scratch[r]
+            g_acc = std.f32.fma(ctrl_gain[row_off + r], gv, g_acc)
+            f_acc = std.f32.fma(ctrl_forget[row_off + r], gv, f_acc)
+        }
+        let gain = tanh_f32(g_acc)
+        let forget = tanh_f32(f_acc)
+        out[d] = (1.0 - forget) * cur[d] + gain * message[d]
+    }
+}
+
+// ============================================================================
+// Relative-Position Attention with Learned Sink Logit
+// ============================================================================
+
+/// Single-head relative-position attention with per-query sink logit `sink_t`.
+///
+/// Implements the exact identity from `llama.cpp`'s `inkling2.cpp`:
+/// `attn_w[k] = exp(score[k] - sink_t) / (1 + sum_j exp(score[j] - sink_t))`
+/// where `score[k] = (dot(q, K[k]) / sqrt(head_dim)) + dot(r, rel_bias[dist])`.
+/// Distance `dist = pos_q - pos_k`; if `dist >= n_extent`, the padded zero row is used (bias = 0).
+pub fn rel_pos_attn_head(
+    q_head: [f32],
+    r_head: [f32],
+    rel_bias: [f32],
+    n_relative: u64,
+    n_extent: u64,
+    sink_t: f32,
+    head_dim: u64,
+    pos_q: u64,
+    k_start: u64,
+    k_end: u64,
+    k_history: [f32],
+    v_history: [f32],
+    mut score_buf: [f32],
+    mut out_head: [f32],
+) {
+    let scale = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let n_keys = k_end - k_start
+    for d in 0..head_dim {
+        out_head[d] = 0.0
+    }
+    if n_keys == 0 {
+        return
+    }
+
+    // Initialize max with the zero sink logit (score = 0 in shifted frame)
+    let max_s: f32 = 0.0
+    for i in 0..n_keys {
+        let pos_k = k_start + i
+        let kv_off = i * head_dim
+        let qk: f32 = 0.0
+        for d in 0..head_dim {
+            qk = std.f32.fma(q_head[d], k_history[kv_off + d], qk)
+        }
+        let dist = if pos_q >= pos_k { pos_q - pos_k } else { 0 }
+        let bias: f32 = 0.0
+        if dist < n_extent {
+            let b_off = dist * n_relative
+            for r in 0..n_relative {
+                bias = std.f32.fma(r_head[r], rel_bias[b_off + r], bias)
+            }
+        }
+        let s = qk * scale + bias - sink_t
+        score_buf[i] = s
+        if s > max_s {
+            max_s = s
+        }
+    }
+
+    // Denominator includes the zero sink term: exp(0 - max_s)
+    let denom = std.f32.exp(-max_s)
+    for i in 0..n_keys {
+        let e = std.f32.exp(score_buf[i] - max_s)
+        score_buf[i] = e
+        denom += e
+    }
+    let inv_d = if denom > 0.0 { 1.0 / denom } else { 0.0 }
+    for i in 0..n_keys {
+        let w = score_buf[i] * inv_d
+        let kv_off = i * head_dim
+        for d in 0..head_dim {
+            out_head[d] = std.f32.fma(w, v_history[kv_off + d], out_head[d])
+        }
+    }
+}
