@@ -6,6 +6,12 @@ Built specifically to run a 26.4B sparse looped MoE model inside **16 GB of unif
 
 ---
 
+## TL;DR
+
+shit works on my crapbook M3 Air with 16 gigs of RAM faster than llama.cpp. Still slow as fuck with handful of tokens/second. 
+
+---
+
 ## How it fits on 16 GB RAM
 
 General-purpose engines treat Inkling 2 Mini's 26.4B weights and 48 logical layers uniformly. `inkling-blood` takes advantage of the model's exact structure:
