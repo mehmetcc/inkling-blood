@@ -141,6 +141,34 @@ The model path is optional on `inkling run`. If the file is not present locally,
 | `--temp F` | `0.0` | Sampling temperature (`0.0` = greedy argmax) |
 | `--seed N` | `42` | Deterministic PRNG seed for sampling |
 
+### 6. Benchmark production matrix shapes (CPU vs. Metal)
+```bash
+./inkling bench --backend cpu
+./inkling bench --backend metal
+```
+
+---
+
+## Hardware health & safe 16 GB M3 defaults
+
+Running `inkling` on an Apple M3 (16 GB unified memory) is safe for every component when configured so macOS doesn't swap:
+
+| Component | Impact | Best practice |
+|---|---|---|
+| **SSD** | **Negligible wear from streaming.** MoE expert streaming is 100% **read-only**; NVMe flash wears on *writes* (TBW), not reads. The only real SSD wear risk is triggering heavy **macOS swap writes** by over-allocating RAM. | Keep `--expert-cache-mb` at `7500`–`8500` MB with other apps open (up to `9500` MB with apps closed) and keep Activity Monitor → Memory Pressure green/yellow. |
+| **RAM** | **Zero physical wear.** DRAM does not degrade under high usage. Because Metal uses **1× single-copy unified memory** (freeing host bytes after GPU registration), RAM stays predictable. | Avoid pushing total engine footprint past ~11 GB wired/resident memory on 16 GB Macs. |
+| **CPU / GPU** | **Protected by hardware thermal & power limits.** Sustained Metal GPU inference draws ~15–25 W and warms the chassis (fan ramps on Pro; throttles gracefully on fanless Air). | Run long sessions on a hard surface with clear airflow. |
+| **Battery** | **Main long-term wear factor** if running sustained GPU loads unplugged and hot. | Stay plugged into wall power for long inference sessions. |
+
+Safe daily-driver baseline for a 16 GB Apple M3:
+```bash
+./inkling run --quant q3 \
+  --expert-cache-mb 8500 \
+  --kv q4 \
+  --ctx 16384 \
+  --backend metal
+```
+
 ---
 
 ## Codebase map
@@ -148,23 +176,21 @@ The model path is optional on `inkling run`. If the file is not present locally,
 | File | Responsibility |
 |---|---|
 | `package.blood` | Package manifest and macOS Objective-C/Metal FFI link config |
-| `config.blood` | `InklingConfig`, `LoopConfig`, `KvQuantMode`, validation, and `compute_memory_budget` |
-| `quant.blood` | `GgmlType` metadata, `Q8_0`/`Q4_0` quantizers, fused dot products (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q3_K`) |
-| `gguf_io.blood` | Streaming GGUF v3 index reader, `inkling2`/`inkling2_loop` config parser, and GGUF writer |
+| `config.blood` | `InklingConfig`, `LoopConfig`, `KvQuantMode`, validation, and `compute_memory_budget` / `compute_memory_budget_from_gguf` |
+| `quant.blood` | `GgmlType` metadata, `Q8_0`/`Q4_0` quantizers, fused dot products & row decoders (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) |
+| `gguf_io.blood` | Symlink-safe (`stat_fd`) streaming GGUF v3 index reader, `inkling2`/`inkling2_loop` config parser, and GGUF writer |
 | `ops.blood` | `RMSNorm`, `L2` clip, `SiTU`, `log_scale_tau`, causal short conv, block AttnRes, loop controller, relative-position sink attention |
-| `kv_cache.blood` | Hybrid SWA ring-buffer + 64-token paged full-attention KV cache and short-conv history |
-| `expert_cache.blood` | Disk-backed MoE expert LRU cache with strict byte cap, loop-core priority, and hit/miss/eviction telemetry |
-| `model.blood` | Pinned weight loader, `ScratchBuffers`, looped 3-stage `forward_token`, and synthetic GGUF generator |
-| `tokenizer.blood` | GGUF vocabulary loader and greedy longest-match UTF-8 encoder/decoder |
+| `kv_cache.blood` | Hybrid SWA ring-buffer + 64-token paged full-attention KV cache (partial-block head decoding, stack tail buffers) and short-conv history |
+| `expert_cache.blood` | Disk-backed MoE expert LRU cache with strict byte cap, single-copy Metal handles, loop-core priority, and telemetry |
+| `model.blood` | Pinned weight loader (axis + superblock validation, `errdefer` Metal cleanup), `ScratchBuffers`, looped 3-stage `forward_token_opt`, and synthetic GGUF generator |
+| `tokenizer.blood` | Byte-level ranked BPE tokenizer (GPT-2 & Inkling/o200k), special-token fast-path, and lossy UTF-8 sequence decoder |
 | `sampler.blood` | Greedy argmax, temperature, top-k, and top-p sampling with deterministic `xorshift64` PRNG |
-| `metal.blood` | Blood `extern service MetalHost` wrapper with safe CPU fallback |
-| `csrc/metal_bridge.m` | Embedded MSL compute kernels (`gemv_f32`, `gemv_f16`, `gemv_q8_0`, `gemv_q4_0`) on unified memory |
-| `main.blood` | CLI (`download`, `inspect`, `budget`, `run`, `selftest`) |
+| `metal.blood` | Blood `extern service MetalHost` wrapper (persistent handles, batched dispatch, live buffer telemetry, safe CPU fallback) |
+| `csrc/metal_bridge.m` | Embedded MSL SIMD-group compute shaders for all 9 GGML types + batched multi-GEMV + concurrency selfcheck |
+| `csrc/pretokenizer.m` | Zero-substring-alloc Foundation Unicode BPE pre-tokenizer (GPT-2 & o200k) |
+| `main.blood` | CLI (`download`, `inspect`, `budget`, `run`, `selftest`, `bench`) |
 | `scripts/download-model.sh` | Standalone resumable Hugging Face GGUF downloader |
-| `core_tests.blood` | Config, budget, quantization, math ops, and streaming GGUF roundtrip tests |
-| `cache_tests.blood` | SWA ring-cap, paged full-attention, KV quant ratio/accuracy, and LRU eviction tests |
-| `model_tests.blood` | Lossless streaming vs. pinned E2E tests (`F32`/`Q4_0`), KV quant E2E, and sampler tests |
-| `metal_tests.blood` | Metal GPU vs. CPU matvec (`F32`/`F16`/`Q8_0`/`Q4_0`) and full E2E equivalence tests |
+| `*_tests.blood` | 33 native unit, tokenizer, cache, E2E, and M3 Metal GPU equivalence/concurrency/leak tests |
 
 ---
 
