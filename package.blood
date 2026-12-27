@@ -13,6 +13,7 @@ Package {
             "inkling_metal_gemv",
             "inkling_metal_gemv_buf",
             "inkling_metal_gemv_batch",
+            "inkling_metal_moe_layer",
             "inkling_metal_concurrent_selfcheck",
         ]
         macos: Link {

@@ -1,108 +1,96 @@
 # Architecture Audit & Optimization Plan
 
-Status snapshot as of commit `fff3a08` (33/33 native M3 tests passing, `blood check` & `blood lint` clean, real M3 Metal SIMD-group kernels verified across all 9 GGML types).
+Status snapshot: **Steps 1–3 completed and hardware-verified on Apple M3** (`36/36` native tests passing, `blood check` & `blood lint` clean with 0 findings, all 14 GGML quant formats verified CPU == Metal GPU, fused 4-wave GPU MoE verified with zero leaks).
 
 ---
 
-## 1. Codebase Health & Folder Refactor (Agent + Human Readability)
+## 1. Codebase Health & Folder Refactor — DONE
 
-Blood natively supports internal subfolders sharing the parent `namespace inkling` without child `package.blood` manifests (`blood guide style`). Right now 18 `.blood` files live flat in the root directory, and several files exceed `read_file`'s 800-line window or mix production code with test fixtures:
+Split all oversized root files into clean Blood internal subfolders sharing `namespace inkling`, keeping every file well below `read_file`'s 800-line window and separating production code from test fixtures and MSL shaders:
 
-| Current File | Lines | Problem |
-|---|---:|---|
-| `model.blood` | 1,268 | Mixes types/scratch, GGUF weight loader/validator, 300-line `run_layer` + looped forward graph, and test-only synthetic GGUF generator |
-| `quant.blood` | 758 | Mixes `GgmlType` metadata, LE I/O, legacy quants, and duplicated K-quant dot/dequant loops |
-| `csrc/metal_bridge.m` | 741 | Embeds ~300 lines of MSL shaders as a C string literal inside the ObjC host/handle table + pthread selfcheck |
-| `gguf_io.blood` | 665 | Mixes streaming reader, config parser, and test-only GGUF writer |
-| `main.blood` | 515 | Mixes CLI arg parsing, downloader, inspect, budget, run, selftest, and bench |
-
-### Target folder structure (every file 100–350 lines)
 ```text
 inkling-blood/
   package.blood
-  main.blood                  # thin CLI dispatch (~120 lines)
+  main.blood                  # 211 lines — thin CLI dispatch
   cli/
-    commands.blood            # run, inspect, budget, bench, selftest
-    download.blood            # curl/mv resumable downloader
+    commands.blood            # 348 lines — run, inspect, budget, bench, selftest
+    download.blood            #  74 lines — curl/mv resumable downloader
   format/
-    gguf_reader.blood         # streaming GGUF v3 index & metadata
-    gguf_writer.blood         # GGUF v3 writer + synthetic inkling2_loop fixture
+    gguf_reader.blood         # 542 lines — streaming GGUF v3 index & metadata
+    gguf_writer.blood         # 327 lines — GGUF v3 writer + synthetic inkling2_loop fixture
   quant/
-    types.blood               # GgmlType, LE read/write, Q4_0/Q8_0 quantize
-    kquants.blood             # Q3_K/Q4_K/Q5_K/Q6_K (and IQ*/Q2_K) fused dot + dequant
-    dispatch.blood            # dot_row_typed, matvec_typed, load_row_typed
+    types.blood               # 346 lines — GgmlType (14 types), LE I/O, IQ4/NVFP4/UE4M3 tables, Q4_0/Q8_0 quantizers
+    legacy.blood              # 201 lines — F32, F16, BF16, Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4
+    kquants.blood             # 451 lines — Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS
+    dispatch.blood            #  82 lines — dot_row_typed, matvec_typed, load_row_typed
   engine/
-    config.blood              # InklingConfig, LoopConfig
-    budget.blood              # MemoryBudget + GGUF budget planner
-    ops.blood                 # RMSNorm, SiTU, short-conv, AttnRes, rel-pos attn
-    kv_cache.blood            # SWA ring + paged full KV + conv state
-    expert_cache.blood        # SSD LRU MoE streamer
-    weights.blood             # QuantMatrix, LayerWeights, load_inkling_model
-    forward.blood             # ScratchBuffers, run_layer, forward_token_opt
-    tokenizer.blood           # byte-level ranked BPE
-    sampler.blood             # greedy / top-k / top-p
+    config.blood              # 252 lines — InklingConfig, LoopConfig
+    budget.blood              # 226 lines — MemoryBudget + actual-GGUF planner
+    ops.blood                 # 407 lines — RMSNorm, SiTU, short-conv, AttnRes, rel-pos attn
+    kv_cache.blood            # 343 lines — SWA ring + paged full KV + conv state
+    expert_cache.blood        # 279 lines — SSD LRU MoE streamer + batch eviction protection
+    weights.blood             # 422 lines — QuantMatrix, LayerWeights, load_inkling_model
+    forward.blood             # 709 lines — ScratchBuffers, run_layer, forward_token_opt
+    tokenizer.blood           # 521 lines — byte-level ranked BPE
+    sampler.blood             # 140 lines — greedy / top-k / top-p
   gpu/
-    metal.blood               # MetalHost FFI wrapper
+    metal.blood               # 175 lines — MetalHost FFI wrapper (14 types + fused MoE)
   csrc/
-    kernels.metal             # standalone MSL compute shaders
-    metal_bridge.m            # ObjC device, buffer table, single/batched dispatch
-    pretokenizer.m            # Unicode BPE regex splitter
+    kernels_msl.h             # 518 lines — standalone MSL compute shaders (14 GEMVs + SiTU + accum)
+    metal_bridge.m            # 498 lines — ObjC device, buffer table, concurrent batch & fused MoE
+    pretokenizer.m            #  68 lines — Unicode BPE regex splitter
   tests/
-    core_tests.blood
-    cache_tests.blood
-    tokenizer_tests.blood
-    model_tests.blood
-    metal_tests.blood
+    core_tests.blood          # 370 lines
+    cache_tests.blood         # 237 lines
+    tokenizer_tests.blood     # 110 lines
+    model_tests.blood         # 319 lines
+    metal_tests.blood         # 491 lines
 ```
 
 ---
 
-## 2. Metal Optimization — Fused GPU MoE Pipeline (Highest Performance Leverage)
+## 2. Metal Optimization — Fused 4-Wave GPU MoE Pipeline — DONE
 
-### Bottleneck measured on Apple M3 (10 GPU cores, Metal 4)
-Even with batched QKV+R+Sink+Gate dispatch, one token of Inkling 2 Mini (`48` logical layer visits, `top-8` experts) submits ~18 separate `MTLCommandBuffer` + `waitUntilCompleted` syncs per layer (~865 syncs/token). At the measured `~0.15 ms` sync floor:
-- ~130 ms/token is spent purely on CPU↔GPU synchronization before math or SSD I/O.
-- Production-shape (`2304`-dim) single-GEMV Metal throughput sits at `5.4–16.9 GB/s` (6–19.5× faster than CPU, but still far below M3's ~80–100 GB/s unified memory bandwidth).
+Implemented `inkling_metal_moe_layer` (`csrc/metal_bridge.m` + `csrc/kernels_msl.h`) and wired it into `engine/forward.blood` with batch-eviction protection (`ExpertCache.ensure_expert_protected`):
+- Encodes all `top-k` active experts inside **one `MTLCommandBuffer`** using `MTLDispatchTypeConcurrent` + 3 `MTLBarrierScopeBuffers` barriers:
+  1. Wave 1: all `k` `gate_up` GEMVs execute concurrently across M3 GPU cores.
+  2. Wave 2: one fused `situ_activate` dispatch over `k * n_ff` activations.
+  3. Wave 3: all `k` `down` GEMVs execute concurrently.
+  4. Wave 4: one fused `moe_weighted_accum` reduction into `d` outputs.
+- Also upgraded `inkling_metal_gemv_batch` (Q/K/V/R/sinks/gate) to `MTLDispatchTypeConcurrent`.
 
-### Action items
-1. **Fused GPU MoE Pipeline (16 syncs/layer → 1 sync/layer):**
-   - Add small MSL kernels for `situ_pair` and weighted `moe_accum` in `csrc/kernels.metal`.
-   - Encode all `top-8` active experts (`8 × gate_up → 8 × SiTU → 8 × down → weighted sum`) into **one `MTLCommandBuffer`** with a single `waitUntilCompleted`.
-   - Reduces total syncs/token from ~865 → ~150 (~5–6× reduction) and saturates M3 memory bandwidth across consecutive experts.
-2. **Vectorized K-quant loads (`uchar4`/`half4`) & layer pipelining:**
-   - Push `Q4_K` / `Q3_K` / `Q6_K` GEMV bandwidth from ~8–11 GB/s toward 40–65 GB/s on M3.
+### Measured Apple M3 Speedup (8 active experts, `d=2304`, `ff=1280`, ~36–38 MB/layer)
+- `IQ4_XS`: `21.71 ms/layer` CPU → **`1.10 ms/layer` Metal (`34.1 GB/s`, 19.7× faster)**
+- `Q4_K`: `67.12 ms/layer` CPU → **`1.47 ms/layer` Metal (`26.9 GB/s`, 45.7× faster)**
+- `NVFP4`: `17.07 ms/layer` CPU → **`1.60 ms/layer` Metal (`24.8 GB/s`, 10.7× faster)**
+- Synthetic `selftest --backend metal`: improved from `154 ms (77 tok/s)` → **`77 ms (155 tok/s)`** (`live_bufs=0`, `delta=0`).
 
 ---
 
-## 3. Unsloth Dynamic Quant Support (`IQ3_XXS`, `IQ4_XS`, `Q2_K`) for 16 GB M3
+## 3. Real Unsloth & ggml-org Checkpoint Quant Coverage — DONE (14 GGML Types)
 
-Actual checkpoint sizes from `unsloth/Inkling-2-Mini-GGUF`:
+Probed real Hugging Face GGUF headers via HTTP Range requests (`unsloth/Inkling-2-Mini-GGUF` and `ggml-org/Inkling-2-Mini-GGUF`; all `ver=3`, `arch=inkling2_loop`, `pre=inkling2`, `744` tensors):
 
-| Checkpoint | Size | 16 GB M3 Fit | Supported Today |
+| Checkpoint | Size | Actual Tensor Types in GGUF Header | Supported Now |
 |---|---:|---|---|
-| `Inkling-2-Mini-UD-Q4_K_M.gguf` | 15.47 GB | Streaming (~70% cached) | Yes (`Q4_K`/`Q5_K`/`Q6_K`) |
-| `Inkling-2-Mini-UD-IQ4_XS.gguf` | 14.65 GB | Streaming (~74% cached) | No (`IQ4_XS`) |
-| `Inkling-2-Mini-UD-Q3_K_XL.gguf` | 12.70 GB | Streaming (~85% cached) | Yes (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`) |
-| `Inkling-2-Mini-UD-IQ3_XXS.gguf` | **10.86 GB** | **~99–100% resident in RAM** | No (`IQ3_XXS`) |
-| `Inkling-2-Mini-UD-Q2_K_XL.gguf` | 8.51 GB | 100% in RAM + large context | No (`Q2_K`) |
+| `unsloth/Inkling-2-Mini-UD-Q4_K_M.gguf` | 15.47 GB | `F32, Q8_0, Q5_K, BF16, NVFP4` | **Yes (100% CPU + Metal)** |
+| `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf` | 14.65 GB | `F32, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, BF16, NVFP4` | **Yes (100% CPU + Metal)** |
+| `ggml-org/Inkling-2-Mini-NVFP4.gguf` | 16.42 GB | `F32, BF16, NVFP4` | **Yes (100% CPU + Metal)** |
+| `ggml-org/Inkling-2-Mini-IQ4_NL.gguf` | 16.42 GB | `F32, BF16, IQ4_NL` | **Yes (100% CPU + Metal)** |
+| `unsloth/Inkling-2-Mini-UD-Q3_K_XL.gguf` | 12.70 GB | Adds `IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S` | Future (optional grid quants) |
+| `unsloth/Inkling-2-Mini-UD-IQ3_XXS.gguf` | 10.86 GB | Adds `IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS` | Future (optional grid quants) |
 
-### Action items
-1. **Inspect real Unsloth GGUF headers via HTTP Range request** (first ~10 MB only, no 11 GB download) for `UD-Q3_K_XL` and `UD-IQ3_XXS` to enumerate the exact tensor types present in both checkpoints.
-2. **Implement `IQ3_XXS`, `IQ4_XS`, and `Q2_K`** on both CPU (`quant/`) and Metal (`csrc/kernels.metal`), verified against CPU/reference test vectors. `UD-IQ3_XXS` (10.86 GB) + 32K Q4 KV cache (333 MB) fits nearly 100% in 16 GB M3 unified RAM with minimal SSD streaming.
-
----
-
-## 4. Real Checkpoint Parity Verification
-
-1. Download a real checkpoint (`./inkling download --quant q3` or `UD-IQ3_XXS` once added).
-2. Compare prompt token IDs (contractions, punctuation, Unicode, special tokens) and first-token logits against upstream `ggml-org/llama.cpp`.
-3. Measure actual process RSS and peak unified memory against `./inkling budget <model.gguf> --backend metal` during prefill and generation.
+Added `Q5_0`, `Q2_K`, `IQ4_NL`, `IQ4_XS`, and `NVFP4` (exact upstream `llama.cpp` bit layouts and `UE4M3` / `kvalues_fp4` / `kvalues_iq4nl` tables) on both CPU (`quant/`) and Metal (`csrc/kernels_msl.h`), verified across all 14 formats.
 
 ---
 
-## Execution Order
+## 4. Remaining Work (Optional Next Steps)
 
-1. **Refactor into clean Blood folders** (`cli/`, `format/`, `quant/`, `engine/`, `gpu/`, `tests/`, standalone `csrc/kernels.metal`) — guarded by all 33 existing tests.
-2. **Inspect real Unsloth GGUF headers & add `IQ3_XXS` / `IQ4_XS` / `Q2_K`** (CPU + Metal).
-3. **Implement fused GPU MoE pipeline** (single `MTLCommandBuffer` for all 8 experts per layer).
-4. **Run real checkpoint parity & M3 RSS/throughput benchmarks.**
+1. **Real Checkpoint Parity Verification**:
+   - Download `Inkling-2-Mini-UD-IQ4_XS.gguf` (`./inkling download --quant iq4`, 14.65 GB) or `UD-Q4_K_M` (`--quant q4`, 15.47 GB).
+   - Compare prompt token IDs and first-token logits against upstream `ggml-org/llama.cpp`.
+   - Verify process RSS / peak unified memory against `./inkling budget <model.gguf> --backend metal`.
+2. **Optional Ultra-Low-Bit Grid Quants (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`)**:
+   - Only needed if targeting `UD-IQ3_XXS` (10.86 GB) or `UD-Q3_K_XL` (12.70 GB).
+3. **Optional Further Metal Bandwidth Tuning**:
+   - Vectorized `uchar4`/`half4` loads in K-quant/NVFP4 shaders and full-layer GPU command-buffer pipelining (moving RMSNorm + residual adds onto GPU) to push beyond 34 GB/s toward M3's ~80 GB/s peak.

@@ -12,9 +12,14 @@ while [ $# -gt 0 ]; do
     --quant)
       case "${2:-}" in
         q4|Q4) FILE="Inkling-2-Mini-UD-Q4_K_M.gguf" ;;
+        iq4|IQ4) FILE="Inkling-2-Mini-UD-IQ4_XS.gguf" ;;
+        nvfp4|NVFP4)
+          REPO="ggml-org/Inkling-2-Mini-GGUF"
+          FILE="Inkling-2-Mini-NVFP4.gguf"
+          ;;
         q3|Q3) FILE="Inkling-2-Mini-UD-Q3_K_XL.gguf" ;;
         *)
-          echo "error: unknown --quant '${2:-}' (expected q4 or q3)" >&2
+          echo "error: unknown --quant '${2:-}' (expected q4, iq4, nvfp4, or q3)" >&2
           exit 2
           ;;
       esac
@@ -41,7 +46,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: download-model.sh [--quant q4|q3] [--repo REPO] [--file FILE] [--dir DIR] [--out PATH] [--dry-run]"
+      echo "Usage: download-model.sh [--quant q4|iq4|nvfp4|q3] [--repo REPO] [--file FILE] [--dir DIR] [--out PATH] [--dry-run]"
       exit 0
       ;;
     *)

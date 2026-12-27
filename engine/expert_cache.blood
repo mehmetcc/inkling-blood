@@ -122,7 +122,7 @@ pub fn ExpertCache.stats(cache: ExpertCache) -> ExpertCacheStats {
     }
 }
 
-fn pick_victim(slabs: [ExpertSlab], protect_key: u64) -> Option<u64> {
+fn pick_victim(slabs: [ExpertSlab], protect_key: u64, protect_since_tick: u64) -> Option<u64> {
     if slabs.len() == 0 {
         return .None
     }
@@ -136,7 +136,7 @@ fn pick_victim(slabs: [ExpertSlab], protect_key: u64) -> Option<u64> {
 
     for i in 0..slabs.len() {
         let s = slabs[i]
-        if s.key == protect_key {
+        if s.key == protect_key || s.last_used >= protect_since_tick {
             continue
         }
         if !s.is_loop_core && (!found_non_core || s.last_used < best_non_core_age) {
@@ -204,6 +204,12 @@ fn evict_index(mut cache: ExpertCache, idx: u64) needs { MetalHost } {
 /// from disk on cache miss and evicting cold experts to stay strictly within `max_bytes`.
 /// Fails with `GgufError` if a single slab exceeds `max_bytes`.
 pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_idx: u64, expert_id: u64) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    cache.ensure_expert_protected(fd, layer_idx, expert_id, std.u64.MAX)?
+}
+
+/// Like `ensure_expert`, but refuses to evict any slab whose `last_used >= protect_since_tick`
+/// so all `top_k` experts for a fused GPU MoE layer stay resident simultaneously.
+fn ExpertCache.ensure_expert_protected(mut cache: ExpertCache, fd: std.os.Fd, layer_idx: u64, expert_id: u64, protect_since_tick: u64) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     cache.clock += 1
     let tick = cache.clock
     let k = expert_key(layer_idx, expert_id)
@@ -224,7 +230,7 @@ pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_id
     let dn_off = desc.down_abs_off + expert_id * desc.down_stride_bytes
 
     while cache.resident_bytes + need_bytes > cache.max_bytes && cache.slabs.len() > 0 {
-        if pick_victim(cache.slabs, k) is .Some(vidx) {
+        if pick_victim(cache.slabs, k, protect_since_tick) is .Some(vidx) {
             evict_index(mut cache, vidx)
         } else {
             break

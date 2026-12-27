@@ -1,0 +1,451 @@
+namespace inkling
+
+// ============================================================================
+// 256-element super-block quant formats:
+// Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS
+// ============================================================================
+
+@inline
+fn q4k_scale_min(j: u64, scales: [u8], s_off: u64) -> (u8, u8) {
+    if j < 4 {
+        (scales[s_off + j] & 63, scales[s_off + j + 4] & 63)
+    } else {
+        let sc = (scales[s_off + j + 4] & 0x0F) | ((scales[s_off + j - 4] >> 6) << 4)
+        let mn = (scales[s_off + j + 4] >> 4) | ((scales[s_off + j] >> 6) << 4)
+        (sc, mn)
+    }
+}
+
+/// Fused `Q2_K` super-block dot product (84 bytes per 256 elements: scales[16], qs[64], d[f16], dmin[f16]).
+pub fn dot_q2_k_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 84
+        let sc_off = b_off
+        let qs_off = b_off + 16
+        let d = read_f16_le(row_bytes, b_off + 80)
+        let dmin = read_f16_le(row_bytes, b_off + 82)
+        let isc: u64 = 0
+        for n in 0..2u64 {
+            let q = qs_off + n * 32
+            let xb = bi * 256 + n * 128
+            for j in 0..4u64 {
+                let shift = (j * 2).to_u8()
+                let sc0 = row_bytes[sc_off + isc]
+                isc += 1
+                let dl0 = d * (sc0 & 0x0F).to_f32()
+                let ml0 = dmin * (sc0 >> 4).to_f32()
+                for l in 0..16u64 {
+                    let qv = ((row_bytes[q + l] >> shift) & 3).to_f32()
+                    sum = std.f32.fma(dl0 * qv - ml0, x[xb + j * 32 + l], sum)
+                }
+                let sc1 = row_bytes[sc_off + isc]
+                isc += 1
+                let dl1 = d * (sc1 & 0x0F).to_f32()
+                let ml1 = dmin * (sc1 >> 4).to_f32()
+                for l in 0..16u64 {
+                    let qv = ((row_bytes[q + l + 16] >> shift) & 3).to_f32()
+                    sum = std.f32.fma(dl1 * qv - ml1, x[xb + j * 32 + 16 + l], sum)
+                }
+            }
+        }
+    }
+    sum
+}
+
+pub fn dequant_q2_k_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 84
+        let sc_off = b_off
+        let qs_off = b_off + 16
+        let d = read_f16_le(data, b_off + 80)
+        let dmin = read_f16_le(data, b_off + 82)
+        let isc: u64 = 0
+        for n in 0..2u64 {
+            let q = qs_off + n * 32
+            let ob = bi * 256 + n * 128
+            for j in 0..4u64 {
+                let shift = (j * 2).to_u8()
+                let sc0 = data[sc_off + isc]
+                isc += 1
+                let dl0 = d * (sc0 & 0x0F).to_f32()
+                let ml0 = dmin * (sc0 >> 4).to_f32()
+                for l in 0..16u64 {
+                    out[ob + j * 32 + l] = dl0 * ((data[q + l] >> shift) & 3).to_f32() - ml0
+                }
+                let sc1 = data[sc_off + isc]
+                isc += 1
+                let dl1 = d * (sc1 & 0x0F).to_f32()
+                let ml1 = dmin * (sc1 >> 4).to_f32()
+                for l in 0..16u64 {
+                    out[ob + j * 32 + 16 + l] = dl1 * ((data[q + l + 16] >> shift) & 3).to_f32() - ml1
+                }
+            }
+        }
+    }
+}
+
+/// Fused `Q4_K` super-block dot product (144 bytes per 256 elements).
+pub fn dot_q4_k_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 144
+        let d = read_f16_le(row_bytes, b_off)
+        let dmin = read_f16_le(row_bytes, b_off + 2)
+        let s_off = b_off + 4
+        let q_off = b_off + 16
+        let x_base = bi * 256
+        let isc: u64 = 0
+        for g in 0..4u64 {
+            let (sc1, m1) = q4k_scale_min(isc, row_bytes, s_off)
+            let (sc2, m2) = q4k_scale_min(isc + 1, row_bytes, s_off)
+            let d1 = d * sc1.to_f32()
+            let min1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let min2 = dmin * m2.to_f32()
+            let qs = q_off + g * 32
+            let xb = x_base + g * 64
+            for l in 0..32u64 {
+                let q = row_bytes[qs + l]
+                sum = std.f32.fma(d1 * (q & 0x0F).to_f32() - min1, x[xb + l], sum)
+                sum = std.f32.fma(d2 * (q >> 4).to_f32() - min2, x[xb + 32 + l], sum)
+            }
+            isc += 2
+        }
+    }
+    sum
+}
+
+pub fn dequant_q4_k_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 144
+        let d = read_f16_le(data, b_off)
+        let dmin = read_f16_le(data, b_off + 2)
+        let s_off = b_off + 4
+        let q_off = b_off + 16
+        let o_base = bi * 256
+        let isc: u64 = 0
+        for g in 0..4u64 {
+            let (sc1, m1) = q4k_scale_min(isc, data, s_off)
+            let (sc2, m2) = q4k_scale_min(isc + 1, data, s_off)
+            let d1 = d * sc1.to_f32()
+            let min1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let min2 = dmin * m2.to_f32()
+            let qs = q_off + g * 32
+            let ob = o_base + g * 64
+            for l in 0..32u64 {
+                let q = data[qs + l]
+                out[ob + l] = d1 * (q & 0x0F).to_f32() - min1
+                out[ob + 32 + l] = d2 * (q >> 4).to_f32() - min2
+            }
+            isc += 2
+        }
+    }
+}
+
+/// Fused `Q3_K` super-block dot product (110 bytes per 256 elements).
+pub fn dot_q3_k_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 110
+        let hm_off = b_off
+        let qs_off = b_off + 32
+        let sc_off = b_off + 96
+        let d_all = read_f16_le(row_bytes, b_off + 108)
+        let sc_arr: [i32; 16] = [0; 16]
+        for j in 0..4u64 {
+            let b0 = row_bytes[sc_off + j]
+            let b1 = row_bytes[sc_off + j + 4]
+            let b2 = row_bytes[sc_off + j + 8]
+            sc_arr[j] = ((b0 & 0x0F).to_u32() | ((b2 & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 4] = ((b1 & 0x0F).to_u32() | (((b2 >> 2) & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 8] = ((b0 >> 4).to_u32() | (((b2 >> 4) & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 12] = ((b1 >> 4).to_u32() | (((b2 >> 6) & 0x03).to_u32() << 4)).to_i32() - 32
+        }
+        let x_base = bi * 256
+        let m: u8 = 1
+        let isc: u64 = 0
+        for n in 0..2u64 {
+            let q = qs_off + n * 32
+            let xb = x_base + n * 128
+            for shift_idx in 0..4u64 {
+                let shift = (shift_idx * 2).to_u8()
+                let dl0 = d_all * sc_arr[isc].to_f32()
+                isc += 1
+                for l in 0..16u64 {
+                    let qv = ((row_bytes[q + l] >> shift) & 3).to_i32()
+                    let hv = if (row_bytes[hm_off + l] & m) != 0 { 0 } else { 4 }
+                    sum = std.f32.fma(dl0 * (qv - hv).to_f32(), x[xb + shift_idx * 32 + l], sum)
+                }
+                let dl1 = d_all * sc_arr[isc].to_f32()
+                isc += 1
+                for l in 0..16u64 {
+                    let qv = ((row_bytes[q + 16 + l] >> shift) & 3).to_i32()
+                    let hv = if (row_bytes[hm_off + 16 + l] & m) != 0 { 0 } else { 4 }
+                    sum = std.f32.fma(dl1 * (qv - hv).to_f32(), x[xb + shift_idx * 32 + 16 + l], sum)
+                }
+                m = m << 1
+            }
+        }
+    }
+    sum
+}
+
+pub fn dequant_q3_k_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 110
+        let hm_off = b_off
+        let qs_off = b_off + 32
+        let sc_off = b_off + 96
+        let d_all = read_f16_le(data, b_off + 108)
+        let sc_arr: [i32; 16] = [0; 16]
+        for j in 0..4u64 {
+            let b0 = data[sc_off + j]
+            let b1 = data[sc_off + j + 4]
+            let b2 = data[sc_off + j + 8]
+            sc_arr[j] = ((b0 & 0x0F).to_u32() | ((b2 & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 4] = ((b1 & 0x0F).to_u32() | (((b2 >> 2) & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 8] = ((b0 >> 4).to_u32() | (((b2 >> 4) & 0x03).to_u32() << 4)).to_i32() - 32
+            sc_arr[j + 12] = ((b1 >> 4).to_u32() | (((b2 >> 6) & 0x03).to_u32() << 4)).to_i32() - 32
+        }
+        let o_base = bi * 256
+        let m: u8 = 1
+        let isc: u64 = 0
+        for n in 0..2u64 {
+            let q = qs_off + n * 32
+            let ob = o_base + n * 128
+            for shift_idx in 0..4u64 {
+                let shift = (shift_idx * 2).to_u8()
+                let dl0 = d_all * sc_arr[isc].to_f32()
+                isc += 1
+                for l in 0..16u64 {
+                    let qv = ((data[q + l] >> shift) & 3).to_i32()
+                    let hv = if (data[hm_off + l] & m) != 0 { 0 } else { 4 }
+                    out[ob + shift_idx * 32 + l] = dl0 * (qv - hv).to_f32()
+                }
+                let dl1 = d_all * sc_arr[isc].to_f32()
+                isc += 1
+                for l in 0..16u64 {
+                    let qv = ((data[q + 16 + l] >> shift) & 3).to_i32()
+                    let hv = if (data[hm_off + 16 + l] & m) != 0 { 0 } else { 4 }
+                    out[ob + shift_idx * 32 + 16 + l] = dl1 * (qv - hv).to_f32()
+                }
+                m = m << 1
+            }
+        }
+    }
+}
+
+/// Fused `Q5_K` super-block dot product (176 bytes per 256 elements).
+pub fn dot_q5_k_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 176
+        let d = read_f16_le(row_bytes, b_off)
+        let dmin = read_f16_le(row_bytes, b_off + 2)
+        let s_off = b_off + 4
+        let qh_off = b_off + 16
+        let qs_off = b_off + 48
+        let x_base = bi * 256
+        let isc: u64 = 0
+        let u1: u8 = 1
+        let u2: u8 = 2
+        for g in 0..4u64 {
+            let (sc1, m1) = q4k_scale_min(isc, row_bytes, s_off)
+            let (sc2, m2) = q4k_scale_min(isc + 1, row_bytes, s_off)
+            let d1 = d * sc1.to_f32()
+            let min1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let min2 = dmin * m2.to_f32()
+            let qs = qs_off + g * 32
+            let xb = x_base + g * 64
+            for l in 0..32u64 {
+                let q = row_bytes[qs + l]
+                let h = row_bytes[qh_off + l]
+                let hi0: u8 = if (h & u1) != 0 { 16 } else { 0 }
+                let hi1: u8 = if (h & u2) != 0 { 16 } else { 0 }
+                sum = std.f32.fma(d1 * ((q & 0x0F) + hi0).to_f32() - min1, x[xb + l], sum)
+                sum = std.f32.fma(d2 * ((q >> 4) + hi1).to_f32() - min2, x[xb + 32 + l], sum)
+            }
+            u1 = u1 << 2
+            u2 = u2 << 2
+            isc += 2
+        }
+    }
+    sum
+}
+
+pub fn dequant_q5_k_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 176
+        let d = read_f16_le(data, b_off)
+        let dmin = read_f16_le(data, b_off + 2)
+        let s_off = b_off + 4
+        let qh_off = b_off + 16
+        let qs_off = b_off + 48
+        let o_base = bi * 256
+        let isc: u64 = 0
+        let u1: u8 = 1
+        let u2: u8 = 2
+        for g in 0..4u64 {
+            let (sc1, m1) = q4k_scale_min(isc, data, s_off)
+            let (sc2, m2) = q4k_scale_min(isc + 1, data, s_off)
+            let d1 = d * sc1.to_f32()
+            let min1 = dmin * m1.to_f32()
+            let d2 = d * sc2.to_f32()
+            let min2 = dmin * m2.to_f32()
+            let qs = qs_off + g * 32
+            let ob = o_base + g * 64
+            for l in 0..32u64 {
+                let q = data[qs + l]
+                let h = data[qh_off + l]
+                let hi0: u8 = if (h & u1) != 0 { 16 } else { 0 }
+                let hi1: u8 = if (h & u2) != 0 { 16 } else { 0 }
+                out[ob + l] = d1 * ((q & 0x0F) + hi0).to_f32() - min1
+                out[ob + 32 + l] = d2 * ((q >> 4) + hi1).to_f32() - min2
+            }
+            u1 = u1 << 2
+            u2 = u2 << 2
+            isc += 2
+        }
+    }
+}
+
+/// Fused `Q6_K` super-block dot product (210 bytes per 256 elements).
+pub fn dot_q6_k_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 210
+        let ql_off = b_off
+        let qh_off = b_off + 128
+        let sc_off = b_off + 192
+        let d = read_f16_le(row_bytes, b_off + 208)
+        let x_base = bi * 256
+        for n in 0..2u64 {
+            let ql = ql_off + n * 64
+            let qh = qh_off + n * 32
+            let sc = sc_off + n * 8
+            let xb = x_base + n * 128
+            for l in 0..32u64 {
+                let isc = l / 16
+                let ql0 = row_bytes[ql + l]
+                let ql1 = row_bytes[ql + l + 32]
+                let qhv = row_bytes[qh + l]
+                let q1 = ((ql0 & 0x0F) | (((qhv >> 0) & 3) << 4)).to_i32() - 32
+                let q2 = ((ql1 & 0x0F) | (((qhv >> 2) & 3) << 4)).to_i32() - 32
+                let q3 = ((ql0 >> 4) | (((qhv >> 4) & 3) << 4)).to_i32() - 32
+                let q4 = ((ql1 >> 4) | (((qhv >> 6) & 3) << 4)).to_i32() - 32
+                let s0 = read_i8(row_bytes, sc + isc).to_f32()
+                let s1 = read_i8(row_bytes, sc + isc + 2).to_f32()
+                let s2 = read_i8(row_bytes, sc + isc + 4).to_f32()
+                let s3 = read_i8(row_bytes, sc + isc + 6).to_f32()
+                sum = std.f32.fma(d * s0 * q1.to_f32(), x[xb + l], sum)
+                sum = std.f32.fma(d * s1 * q2.to_f32(), x[xb + l + 32], sum)
+                sum = std.f32.fma(d * s2 * q3.to_f32(), x[xb + l + 64], sum)
+                sum = std.f32.fma(d * s3 * q4.to_f32(), x[xb + l + 96], sum)
+            }
+        }
+    }
+    sum
+}
+
+pub fn dequant_q6_k_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 210
+        let ql_off = b_off
+        let qh_off = b_off + 128
+        let sc_off = b_off + 192
+        let d = read_f16_le(data, b_off + 208)
+        let o_base = bi * 256
+        for n in 0..2u64 {
+            let ql = ql_off + n * 64
+            let qh = qh_off + n * 32
+            let sc = sc_off + n * 8
+            let ob = o_base + n * 128
+            for l in 0..32u64 {
+                let isc = l / 16
+                let ql0 = data[ql + l]
+                let ql1 = data[ql + l + 32]
+                let qhv = data[qh + l]
+                let q1 = ((ql0 & 0x0F) | (((qhv >> 0) & 3) << 4)).to_i32() - 32
+                let q2 = ((ql1 & 0x0F) | (((qhv >> 2) & 3) << 4)).to_i32() - 32
+                let q3 = ((ql0 >> 4) | (((qhv >> 4) & 3) << 4)).to_i32() - 32
+                let q4 = ((ql1 >> 4) | (((qhv >> 6) & 3) << 4)).to_i32() - 32
+                let s0 = read_i8(data, sc + isc).to_f32()
+                let s1 = read_i8(data, sc + isc + 2).to_f32()
+                let s2 = read_i8(data, sc + isc + 4).to_f32()
+                let s3 = read_i8(data, sc + isc + 6).to_f32()
+                out[ob + l] = d * s0 * q1.to_f32()
+                out[ob + l + 32] = d * s1 * q2.to_f32()
+                out[ob + l + 64] = d * s2 * q3.to_f32()
+                out[ob + l + 96] = d * s3 * q4.to_f32()
+            }
+        }
+    }
+}
+
+/// Fused `IQ4_XS` super-block dot product (136 bytes per 256 elements: d[f16], scales_h[u16], scales_l[4], qs[128]).
+pub fn dot_iq4_xs_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 256
+    let sum: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 136
+        let d = read_f16_le(row_bytes, b_off)
+        let sh = read_u16_le(row_bytes, b_off + 2).to_u32()
+        let sl_off = b_off + 4
+        let qs_off = b_off + 8
+        let x_base = bi * 256
+        for ib in 0..8u64 {
+            let sl_byte = row_bytes[sl_off + ib / 2]
+            let lo = ((sl_byte >> ((ib % 2) * 4).to_u8()) & 0x0F).to_u32()
+            let hi = ((sh >> (ib * 2).to_u32()) & 3) << 4
+            let dl = d * ((lo | hi).to_i32() - 32).to_f32()
+            let q = qs_off + ib * 16
+            let xb = x_base + ib * 32
+            let sub: f32 = 0.0
+            for j in 0..16u64 {
+                let bv = row_bytes[q + j]
+                sub = std.f32.fma(iq4nl_val(bv & 0x0F), x[xb + j], sub)
+                sub = std.f32.fma(iq4nl_val(bv >> 4), x[xb + j + 16], sub)
+            }
+            sum = std.f32.fma(sub, dl, sum)
+        }
+    }
+    sum
+}
+
+pub fn dequant_iq4_xs_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 256
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 136
+        let d = read_f16_le(data, b_off)
+        let sh = read_u16_le(data, b_off + 2).to_u32()
+        let sl_off = b_off + 4
+        let qs_off = b_off + 8
+        let o_base = bi * 256
+        for ib in 0..8u64 {
+            let sl_byte = data[sl_off + ib / 2]
+            let lo = ((sl_byte >> ((ib % 2) * 4).to_u8()) & 0x0F).to_u32()
+            let hi = ((sh >> (ib * 2).to_u32()) & 3) << 4
+            let dl = d * ((lo | hi).to_i32() - 32).to_f32()
+            let q = qs_off + ib * 16
+            let ob = o_base + ib * 32
+            for j in 0..16u64 {
+                let bv = data[q + j]
+                out[ob + j] = iq4nl_val(bv & 0x0F) * dl
+                out[ob + j + 16] = iq4nl_val(bv >> 4) * dl
+            }
+        }
+    }
+}

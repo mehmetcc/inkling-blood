@@ -1,0 +1,709 @@
+namespace inkling
+
+/// Reusable single-token scratch buffers shared across all 48 logical layer visits
+/// so autoregressive decoding allocates almost zero heap memory per token.
+pub struct ScratchBuffers {
+    pub cur: Vec<f32>
+    pub inp_sa: Vec<f32>
+    pub ffn_inp: Vec<f32>
+    pub q_inp: Vec<f32>
+    pub k_inp: Vec<f32>
+    pub v_inp: Vec<f32>
+    pub q_vec: Vec<f32>
+    pub k_raw: Vec<f32>
+    pub k_conv: Vec<f32>
+    pub v_raw: Vec<f32>
+    pub v_conv: Vec<f32>
+    pub r_vec: Vec<f32>
+    pub k_taps: Vec<f32>
+    pub v_taps: Vec<f32>
+    pub sinks: Vec<f32>
+    pub attn_out: Vec<f32>
+    pub gate_vec: Vec<f32>
+    pub o_proj: Vec<f32>
+    pub attn_post: Vec<f32>
+    pub mix_out: Vec<f32>
+    pub norm_scratch: Vec<f32>
+    pub score_scratch: Vec<f32>
+    pub msg_out: Vec<f32>
+    pub ctrl_cat: Vec<f32>
+    pub ctrl_gate: Vec<f32>
+    pub ctrl_tmp: Vec<f32>
+    pub router_logits: Vec<f32>
+    pub router_probs: Vec<f32>
+    pub router_scores: Vec<f32>
+    pub router_used: Vec<bool>
+    pub sel_ids: Vec<u64>
+    pub sel_w: Vec<f32>
+    pub moe_gu_handles: Vec<u64>
+    pub moe_dn_handles: Vec<u64>
+    pub moe_accum: Vec<f32>
+    pub ffn_normed: Vec<f32>
+    pub exp_gate_up: Vec<f32>
+    pub exp_act: Vec<f32>
+    pub exp_down: Vec<f32>
+    pub ffn_post: Vec<f32>
+    pub kv_k_row: Vec<f32>
+    pub kv_v_row: Vec<f32>
+    pub kv_k_win: Vec<f32>
+    pub kv_v_win: Vec<f32>
+    pub attn_scores: Vec<f32>
+    pub logits: Vec<f32>
+    pub blocks: Vec<f32>
+    pub prelude_cur: Vec<f32>
+    pub prelude_blocks: Vec<f32>
+    pub prev_bank: Vec<f32>
+    pub prev_out: Vec<f32>
+    pub batch_out: Vec<f32>
+}
+
+fn make_false_bools(n: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _i in 0..n {
+        v.push(false)
+    }
+    v
+}
+
+fn make_zero_u64s(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+fn zeros_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
+    let d = cfg.n_embd
+    let n_q = cfg.n_embd_q()
+    let n_kv = cfg.n_embd_k_gqa()
+    let max_blocks = cfg.n_phys + 4
+    let max_rank = if cfg.loop_cfg.gate_rank > 0 { cfg.loop_cfg.gate_rank } else { 1 }
+    let max_taps = cfg.n_head_kv * cfg.n_shortconv_l_cache
+    ScratchBuffers {
+        cur: zeros_f32(d),
+        inp_sa: zeros_f32(d),
+        ffn_inp: zeros_f32(d),
+        q_inp: zeros_f32(d),
+        k_inp: zeros_f32(d),
+        v_inp: zeros_f32(d),
+        q_vec: zeros_f32(n_q),
+        k_raw: zeros_f32(n_kv),
+        k_conv: zeros_f32(n_kv),
+        v_raw: zeros_f32(n_kv),
+        v_conv: zeros_f32(n_kv),
+        r_vec: zeros_f32(cfg.n_relative * cfg.n_head),
+        k_taps: zeros_f32(max_taps),
+        v_taps: zeros_f32(max_taps),
+        sinks: zeros_f32(cfg.n_head),
+        attn_out: zeros_f32(n_q),
+        gate_vec: zeros_f32(n_q),
+        o_proj: zeros_f32(d),
+        attn_post: zeros_f32(d),
+        mix_out: zeros_f32(d * 4),
+        norm_scratch: zeros_f32(max_blocks * d),
+        score_scratch: zeros_f32(max_blocks),
+        msg_out: zeros_f32(d * 4),
+        ctrl_cat: zeros_f32(d * 2),
+        ctrl_gate: zeros_f32(max_rank),
+        ctrl_tmp: zeros_f32(d),
+        router_logits: zeros_f32(cfg.n_experts),
+        router_probs: zeros_f32(cfg.n_experts),
+        router_scores: zeros_f32(cfg.n_experts),
+        router_used: make_false_bools(cfg.n_experts),
+        sel_ids: make_zero_u64s(cfg.n_expert_used),
+        sel_w: zeros_f32(cfg.n_expert_used),
+        moe_gu_handles: make_zero_u64s(cfg.n_expert_used),
+        moe_dn_handles: make_zero_u64s(cfg.n_expert_used),
+        moe_accum: zeros_f32(d),
+        ffn_normed: zeros_f32(d),
+        exp_gate_up: zeros_f32(cfg.n_ff_exp * 2),
+        exp_act: zeros_f32(cfg.n_ff_exp),
+        exp_down: zeros_f32(d),
+        ffn_post: zeros_f32(d),
+        kv_k_row: zeros_f32(n_kv),
+        kv_v_row: zeros_f32(n_kv),
+        kv_k_win: zeros_f32(max_ctx * cfg.head_dim),
+        kv_v_win: zeros_f32(max_ctx * cfg.head_dim),
+        attn_scores: zeros_f32(max_ctx),
+        logits: zeros_f32(cfg.vocab_size_padded),
+        blocks: zeros_f32(max_blocks * d),
+        prelude_cur: zeros_f32(d),
+        prelude_blocks: zeros_f32(max_blocks * d),
+        prev_bank: zeros_f32(max_blocks * d),
+        prev_out: zeros_f32(d),
+        batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head),
+    }
+}
+
+
+/// Zero-allocation top-k MoE router selection writing directly into `ScratchBuffers`.
+fn select_top_k_experts_into(
+    logits: [f32],
+    bias_opt: Option<[f32]>,
+    top_k: u64,
+    route_scale: f32,
+    mut probs: [f32],
+    mut scores: [f32],
+    mut used: [bool],
+    mut sel_ids: [u64],
+    mut sel_w: [f32],
+) {
+    let n = logits.len()
+    for i in 0..n {
+        let p = sigmoid_f32(logits[i])
+        probs[i] = p
+        let b = match bias_opt {
+            .Some(bv) => bv[i],
+            .None => 0.0,
+        }
+        scores[i] = p + b
+        used[i] = false
+    }
+
+    let w_sum: f32 = 0.0
+    for k in 0..top_k {
+        let best_i: u64 = 0
+        let best_s: f32 = -1.0e30
+        let found = false
+        for i in 0..n {
+            if !used[i] && (!found || scores[i] > best_s) {
+                found = true
+                best_i = i
+                best_s = scores[i]
+            }
+        }
+        used[best_i] = true
+        sel_ids[k] = best_i
+        sel_w[k] = probs[best_i]
+        w_sum += probs[best_i]
+    }
+
+    let denom = if w_sum > 1.0e-20 { w_sum } else { 1.0e-20 }
+    for k in 0..top_k {
+        sel_w[k] = (sel_w[k] / denom) * route_scale
+    }
+}
+
+fn copy_f32(src: [f32], mut dst: [f32]) {
+    for i in 0..src.len() {
+        dst[i] = src[i]
+    }
+}
+
+/// Run one logical layer evaluation (attention + short-conv + block AttnRes + MoE + short-conv).
+/// Returns the updated `n_blocks` count.
+fn run_layer(
+    model: InklingModel,
+    il: u64,
+    ip: u64,
+    pos: u64,
+    tau: f32,
+    n_blocks: u64,
+    has_messages: bool,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let cfg = model.cfg
+    let d = cfg.n_embd
+    let n_head = cfg.n_head
+    let n_head_kv = cfg.n_head_kv
+    let hd = cfg.head_dim
+    let n_q = cfg.n_embd_q()
+    let n_kv = cfg.n_embd_k_gqa()
+    let n_rel = cfg.n_relative
+    let n_conv = cfg.n_shortconv_l_cache
+    let eps = cfg.rms_norm_eps
+    let n_ff = cfg.n_ff_exp
+    let backend = model.backend
+    let l = model.layers[ip]
+    let is_swa = l.is_swa
+
+    // Save residual stream input inpSA
+    copy_f32(sc.cur, mut sc.inp_sa)
+
+    // Block Attention Residuals for Q, K, V attention inputs
+    if l.has_attn_res_query {
+        let n_queries: u64 = if is_swa { 1 } else { 3 }
+        attn_res_mix(
+            sc.blocks[0..(n_blocks * d)],
+            n_blocks,
+            sc.cur,
+            d,
+            l.attn_res_query,
+            n_queries,
+            eps,
+            mut sc.norm_scratch,
+            mut sc.score_scratch,
+            mut sc.mix_out,
+        )
+        copy_f32(sc.mix_out[0..d], mut sc.q_inp)
+        if is_swa {
+            copy_f32(sc.q_inp, mut sc.k_inp)
+            copy_f32(sc.q_inp, mut sc.v_inp)
+        } else {
+            copy_f32(sc.mix_out[d..(2 * d)], mut sc.k_inp)
+            copy_f32(sc.mix_out[(2 * d)..(3 * d)], mut sc.v_inp)
+        }
+    } else {
+        copy_f32(sc.cur, mut sc.q_inp)
+        copy_f32(sc.cur, mut sc.k_inp)
+        copy_f32(sc.cur, mut sc.v_inp)
+    }
+
+    // Cross-pass loop controller gating on Q, K, V inputs
+    if has_messages && l.loop_w.present {
+        let rank = cfg.loop_cfg.gate_rank
+        let c0 = l.loop_w.ctrls[0]
+        loop_control(sc.q_inp, sc.msg_out[0..d], d, rank, eps, c0.down, c0.gain, c0.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.q_inp)
+        let c1 = l.loop_w.ctrls[1]
+        loop_control(sc.k_inp, sc.msg_out[d..(2 * d)], d, rank, eps, c1.down, c1.gain, c1.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.k_inp)
+        let c2 = l.loop_w.ctrls[2]
+        loop_control(sc.v_inp, sc.msg_out[(2 * d)..(3 * d)], d, rank, eps, c2.down, c2.gain, c2.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+    }
+
+    // Input RMSNorms
+    if is_swa {
+        rms_norm(sc.q_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.q_inp)
+        if has_messages {
+            rms_norm(sc.k_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            copy_f32(sc.ctrl_tmp, mut sc.k_inp)
+            rms_norm(sc.v_inp, l.attn_norm, eps, mut sc.ctrl_tmp)
+            copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+        } else {
+            copy_f32(sc.q_inp, mut sc.k_inp)
+            copy_f32(sc.q_inp, mut sc.v_inp)
+        }
+    } else {
+        rms_norm(sc.q_inp, l.attn_q_inp_norm, eps, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.q_inp)
+        rms_norm(sc.k_inp, l.attn_k_inp_norm, eps, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.k_inp)
+        rms_norm(sc.v_inp, l.attn_v_inp_norm, eps, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.v_inp)
+    }
+
+    // Projections: Q, K, V, R, sinks, and output gate.
+    // On Metal, batch all projections sharing `sc.q_inp` into ONE MTLCommandBuffer!
+    let n_r = n_rel * n_head
+    let qkv_shared = is_swa && !has_messages
+    let gate_computed = false
+    if backend == BackendKind.Metal
+        && l.wq.mtl_handle != 0
+        && l.attn_rel.mtl_handle != 0
+        && l.attn_sink_proj.mtl_handle != 0
+        && l.wqkv_gate.mtl_handle != 0 {
+        let can_batch6 = qkv_shared && l.wk.mtl_handle != 0 && l.wv.mtl_handle != 0
+        if can_batch6 {
+            let o1 = n_q
+            let o2 = o1 + n_kv
+            let o3 = o2 + n_kv
+            let o4 = o3 + n_r
+            let o5 = o4 + n_head
+            let tot = o5 + n_q
+            let tys: [u32; 6] = [
+                ggml_type_to_u32(l.wq.ty),
+                ggml_type_to_u32(l.wk.ty),
+                ggml_type_to_u32(l.wv.ty),
+                ggml_type_to_u32(l.attn_rel.ty),
+                ggml_type_to_u32(l.attn_sink_proj.ty),
+                ggml_type_to_u32(l.wqkv_gate.ty),
+            ]
+            let hs: [u64; 6] = [
+                l.wq.mtl_handle,
+                l.wk.mtl_handle,
+                l.wv.mtl_handle,
+                l.attn_rel.mtl_handle,
+                l.attn_sink_proj.mtl_handle,
+                l.wqkv_gate.mtl_handle,
+            ]
+            let rws: [u32; 6] = [n_q.to_u32(), n_kv.to_u32(), n_kv.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
+            let ofs: [u32; 6] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32(), o4.to_u32(), o5.to_u32()]
+            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
+                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
+                copy_f32(sc.batch_out[o1..o2], mut sc.k_raw)
+                copy_f32(sc.batch_out[o2..o3], mut sc.v_raw)
+                copy_f32(sc.batch_out[o3..o4], mut sc.r_vec)
+                copy_f32(sc.batch_out[o4..o5], mut sc.sinks)
+                copy_f32(sc.batch_out[o5..tot], mut sc.gate_vec)
+                gate_computed = true
+            }
+        } else {
+            let o1 = n_q
+            let o2 = o1 + n_r
+            let o3 = o2 + n_head
+            let tot = o3 + n_q
+            let tys: [u32; 4] = [
+                ggml_type_to_u32(l.wq.ty),
+                ggml_type_to_u32(l.attn_rel.ty),
+                ggml_type_to_u32(l.attn_sink_proj.ty),
+                ggml_type_to_u32(l.wqkv_gate.ty),
+            ]
+            let hs: [u64; 4] = [l.wq.mtl_handle, l.attn_rel.mtl_handle, l.attn_sink_proj.mtl_handle, l.wqkv_gate.mtl_handle]
+            let rws: [u32; 4] = [n_q.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
+            let ofs: [u32; 4] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32()]
+            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
+                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
+                copy_f32(sc.batch_out[o1..o2], mut sc.r_vec)
+                copy_f32(sc.batch_out[o2..o3], mut sc.sinks)
+                copy_f32(sc.batch_out[o3..tot], mut sc.gate_vec)
+                dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
+                dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
+                gate_computed = true
+            }
+        }
+    }
+    if !gate_computed {
+        dispatch_matvec_h(backend, l.wq.ty, l.wq.mtl_handle, l.wq.data, 0, n_q, d, sc.q_inp, mut sc.q_vec)
+        dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
+        dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
+        dispatch_matvec_h(backend, l.attn_rel.ty, l.attn_rel.mtl_handle, l.attn_rel.data, 0, n_r, d, sc.q_inp, mut sc.r_vec)
+        dispatch_matvec_h(backend, l.attn_sink_proj.ty, l.attn_sink_proj.mtl_handle, l.attn_sink_proj.data, 0, n_head, d, sc.q_inp, mut sc.sinks)
+    }
+
+    // Short causal conv on K and V (with dynamic per-head taps on full-attention layers)
+    let k_hist_off = kv.conv_offset(il, 0)
+    let v_hist_off = kv.conv_offset(il, n_kv)
+    if is_swa {
+        causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
+        causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+    } else {
+        dispatch_matvec_h(backend, l.attn_k_conv_proj.ty, l.attn_k_conv_proj.mtl_handle, l.attn_k_conv_proj.data, 0, n_conv * n_head_kv, d, sc.k_inp, mut sc.k_taps)
+        dispatch_matvec_h(backend, l.attn_v_conv_proj.ty, l.attn_v_conv_proj.mtl_handle, l.attn_v_conv_proj.data, 0, n_conv * n_head_kv, d, sc.v_inp, mut sc.v_taps)
+        causal_short_conv_step(sc.k_raw, l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(sc.k_taps), n_head_kv, mut sc.k_conv)
+        causal_short_conv_step(sc.v_raw, l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(sc.v_taps), n_head_kv, mut sc.v_conv)
+    }
+
+    // Q/K/R L2 clipping & V gamma-free RMSNorm
+    for h in 0..n_head {
+        let q_off = h * hd
+        l2_clip_head(mut sc.q_vec[q_off..(q_off + hd)], .Some(l.attn_q_clip[q_off..(q_off + hd)]), cfg.qk_clip)
+        let r_off = h * n_rel
+        l2_clip_head(mut sc.r_vec[r_off..(r_off + n_rel)], .Some(l.attn_rel_clip[r_off..(r_off + n_rel)]), cfg.rel_clip)
+        if !is_swa {
+            for j in 0..hd {
+                sc.q_vec[q_off + j] = sc.q_vec[q_off + j] * tau
+            }
+            for j in 0..n_rel {
+                sc.r_vec[r_off + j] = sc.r_vec[r_off + j] * tau
+            }
+        }
+    }
+    for kh in 0..n_head_kv {
+        let kv_off = kh * hd
+        l2_clip_head(mut sc.k_conv[kv_off..(kv_off + hd)], .None, cfg.qk_clip)
+        rms_norm_no_gamma(sc.v_conv[kv_off..(kv_off + hd)], eps, mut sc.kv_v_row[kv_off..(kv_off + hd)])
+    }
+    copy_f32(sc.kv_v_row, mut sc.v_conv)
+
+    // Store quantized K, V into hybrid KV cache slot `il`
+    kv.append_kv(il, pos, sc.k_conv, sc.v_conv)
+
+    // GQA relative-position attention: decode each KV head window ONCE and share across its Q heads
+    let k_start = kv.window_start(il, pos)
+    let k_end = pos + 1
+    let gqa_ratio = n_head / n_head_kv
+    let n_extent: u64 = if is_swa { cfg.sliding_window } else { cfg.n_relative_extent }
+    for kh in 0..n_head_kv {
+        kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+        for g in 0..gqa_ratio {
+            let h = kh * gqa_ratio + g
+            let q_off = h * hd
+            let r_off = h * n_rel
+            rel_pos_attn_head(
+                sc.q_vec[q_off..(q_off + hd)],
+                sc.r_vec[r_off..(r_off + n_rel)],
+                l.attn_rel_bias,
+                n_rel,
+                n_extent,
+                sc.sinks[h],
+                hd,
+                pos,
+                k_start,
+                k_end,
+                sc.kv_k_win,
+                sc.kv_v_win,
+                mut sc.attn_scores,
+                mut sc.attn_out[q_off..(q_off + hd)],
+            )
+        }
+    }
+
+    // Sigmoid output gate + wo projection + post-attn short-conv
+    if !gate_computed {
+        dispatch_matvec_h(backend, l.wqkv_gate.ty, l.wqkv_gate.mtl_handle, l.wqkv_gate.data, 0, n_q, d, sc.q_inp, mut sc.gate_vec)
+    }
+    for i in 0..n_q {
+        sc.attn_out[i] = sc.attn_out[i] * sigmoid_f32(sc.gate_vec[i])
+    }
+    dispatch_matvec_h(backend, l.wo.ty, l.wo.mtl_handle, l.wo.data, 0, d, n_q, sc.attn_out, mut sc.o_proj)
+    let ap_off = kv.conv_offset(il, 2 * n_kv)
+    causal_short_conv_step(sc.o_proj, l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+
+    // Block AttnRes boundary: push inpSA to blocks at `ip % block_size == 0`
+    let next_n_blocks = n_blocks
+    if (ip % cfg.attn_res_block_size) == 0 {
+        let b_off = n_blocks * d
+        copy_f32(sc.inp_sa, mut sc.blocks[b_off..(b_off + d)])
+        next_n_blocks = n_blocks + 1
+        copy_f32(sc.attn_post, mut sc.ffn_inp)
+    } else {
+        for i in 0..d {
+            sc.ffn_inp[i] = sc.inp_sa[i] + sc.attn_post[i]
+        }
+    }
+
+    // MoE FFN input mix + optional loop controller + RMSNorm
+    attn_res_mix(
+        sc.blocks[0..(next_n_blocks * d)],
+        next_n_blocks,
+        sc.ffn_inp,
+        d,
+        l.ffn_res_query,
+        1,
+        eps,
+        mut sc.norm_scratch,
+        mut sc.score_scratch,
+        mut sc.mix_out,
+    )
+    copy_f32(sc.mix_out[0..d], mut sc.cur)
+    if has_messages && l.loop_w.present {
+        let c3 = l.loop_w.ctrls[3]
+        loop_control(sc.cur, sc.msg_out[(3 * d)..(4 * d)], d, cfg.loop_cfg.gate_rank, eps, c3.down, c3.gain, c3.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+        copy_f32(sc.ctrl_tmp, mut sc.cur)
+    }
+    rms_norm(sc.cur, l.ffn_norm, eps, mut sc.ffn_normed)
+
+    // Route top-k experts (f32 router, zero allocations via ScratchBuffers)
+    for e in 0..cfg.n_experts {
+        let r_off = e * d
+        let acc: f32 = 0.0
+        for j in 0..d {
+            acc = std.f32.fma(l.ffn_gate_inp[r_off + j], sc.ffn_normed[j], acc)
+        }
+        sc.router_logits[e] = acc
+    }
+    let bias_opt: Option<[f32]> = if l.has_exp_bias { .Some(l.ffn_exp_probs_b) } else { .None }
+    select_top_k_experts_into(
+        sc.router_logits,
+        bias_opt,
+        cfg.n_expert_used,
+        cfg.expert_weights_scale,
+        mut sc.router_probs,
+        mut sc.router_scores,
+        mut sc.router_used,
+        mut sc.sel_ids,
+        mut sc.sel_w,
+    )
+
+    // Stream & evaluate active experts via ExpertCache.
+    // On Metal with room for all top-k slabs simultaneously, fuse all active experts
+    // (`gate_up -> SiTU -> down -> weighted_accum`) into ONE MTLCommandBuffer!
+    let desc = model.expert_descs[ip]
+    let fused_done = false
+    if backend == BackendKind.Metal
+        && cfg.n_expert_used > 0
+        && cfg.n_expert_used <= 16
+        && ec.max_bytes >= cfg.n_expert_used * ec.min_slab_bytes {
+        let batch_tick = ec.clock + 1
+        let all_mtl = true
+        for k in 0..cfg.n_expert_used {
+            let slab_idx = ec.ensure_expert_protected(fd, ip, sc.sel_ids[k], batch_tick)?
+            let gu_h = ec.slabs[slab_idx].gate_up_mtl
+            let dn_h = ec.slabs[slab_idx].down_mtl
+            sc.moe_gu_handles[k] = gu_h
+            sc.moe_dn_handles[k] = dn_h
+            if gu_h == 0 || dn_h == 0 {
+                all_mtl = false
+            }
+        }
+        if all_mtl {
+            fused_done = metal_moe_layer(
+                desc.gate_up_ty,
+                desc.down_ty,
+                sc.moe_gu_handles,
+                sc.moe_dn_handles,
+                sc.sel_w,
+                sc.ffn_normed,
+                mut sc.moe_accum,
+                n_ff,
+                d,
+                cfg.situ_beta,
+                cfg.situ_linear_beta,
+            )
+        }
+    }
+    if !fused_done {
+        for i in 0..d {
+            sc.moe_accum[i] = 0.0
+        }
+        for k in 0..cfg.n_expert_used {
+            let eid = sc.sel_ids[k]
+            let wt = sc.sel_w[k]
+            let slab_idx = ec.ensure_expert(fd, ip, eid)?
+            let gu_bytes = ec.slabs[slab_idx].gate_up_bytes
+            let dn_bytes = ec.slabs[slab_idx].down_bytes
+            let gu_mtl = ec.slabs[slab_idx].gate_up_mtl
+            let dn_mtl = ec.slabs[slab_idx].down_mtl
+            dispatch_matvec_h(backend, desc.gate_up_ty, gu_mtl, gu_bytes, 0, 2 * n_ff, d, sc.ffn_normed, mut sc.exp_gate_up)
+            for j in 0..n_ff {
+                sc.exp_act[j] = situ_pair(sc.exp_gate_up[j], sc.exp_gate_up[n_ff + j], cfg.situ_beta, cfg.situ_linear_beta)
+            }
+            dispatch_matvec_h(backend, desc.down_ty, dn_mtl, dn_bytes, 0, d, n_ff, sc.exp_act, mut sc.exp_down)
+            for j in 0..d {
+                sc.moe_accum[j] = std.f32.fma(wt, sc.exp_down[j], sc.moe_accum[j])
+            }
+        }
+    }
+
+    // Post-FFN short-conv + residual add
+    let fp_off = kv.conv_offset(il, 2 * n_kv + d)
+    causal_short_conv_step(sc.moe_accum, l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+    for i in 0..d {
+        sc.cur[i] = sc.ffn_inp[i] + sc.ffn_post[i]
+    }
+    next_n_blocks
+}
+
+/// Forward one token through the full `inkling2_loop` / `inkling2` execution graph.
+/// When `compute_logits` is false (intermediate prefill tokens), updates KV/conv state
+/// and skips the expensive `output_res_query` + `output_norm` + `lm_head` projection.
+pub fn forward_token_opt(
+    model: InklingModel,
+    token_id: u64,
+    pos: u64,
+    compute_logits: bool,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let cfg = model.cfg
+    let d = cfg.n_embd
+    let eps = cfg.rms_norm_eps
+
+    // Token embedding + RMSNorm
+    let emb_rb = ggml_row_bytes(model.tok_embd.ty, d)
+    load_row_typed(model.tok_embd.ty, model.tok_embd.data, token_id * emb_rb, d, mut sc.ctrl_tmp)
+    rms_norm(sc.ctrl_tmp, model.tok_norm, eps, mut sc.cur)
+
+    let tau = log_scale_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
+    let n_blocks: u64 = 0
+
+    if cfg.loop_cfg.enabled {
+        let start = cfg.loop_cfg.core_start
+        let end = cfg.loop_cfg.core_end
+        let n_passes = cfg.loop_cfg.n_passes
+
+        // 1) Prelude: physical layers 0..core_start
+        for il in 0..start {
+            n_blocks = run_layer(model, il, il, pos, tau, n_blocks, false, fd, mut ec, mut kv, mut sc)?
+        }
+
+        // Snapshot prelude state for every pass
+        copy_f32(sc.cur, mut sc.prelude_cur)
+        let prelude_nb = n_blocks
+        copy_f32(sc.blocks[0..(prelude_nb * d)], mut sc.prelude_blocks[0..(prelude_nb * d)])
+        let prev_bank_nb: u64 = 0
+
+        // 2) Looped core: core_start..core_end executed n_passes times
+        for pass in 0..n_passes {
+            if pass > 0 {
+                let bank_start = prelude_nb + 1
+                if n_blocks > bank_start {
+                    prev_bank_nb = n_blocks - bank_start
+                    let s_off = bank_start * d
+                    copy_f32(sc.blocks[s_off..(n_blocks * d)], mut sc.prev_bank[0..(prev_bank_nb * d)])
+                } else {
+                    prev_bank_nb = 0
+                }
+                copy_f32(sc.cur, mut sc.prev_out)
+                copy_f32(sc.prelude_cur, mut sc.cur)
+                n_blocks = prelude_nb
+                copy_f32(sc.prelude_blocks[0..(prelude_nb * d)], mut sc.blocks[0..(prelude_nb * d)])
+            }
+            for ip in start..end {
+                let il = cfg.core_slot(pass, ip)
+                if pass > 0 {
+                    attn_res_mix(
+                        sc.prev_bank[0..(prev_bank_nb * d)],
+                        prev_bank_nb,
+                        sc.prev_out,
+                        d,
+                        model.layers[ip].loop_w.msg_query,
+                        4,
+                        eps,
+                        mut sc.norm_scratch,
+                        mut sc.score_scratch,
+                        mut sc.msg_out,
+                    )
+                }
+                n_blocks = run_layer(model, il, ip, pos, tau, n_blocks, pass > 0, fd, mut ec, mut kv, mut sc)?
+            }
+        }
+
+        // 3) Postlude: physical layers core_end..n_phys
+        for il in end..cfg.n_phys {
+            n_blocks = run_layer(model, il, il, pos, tau, n_blocks, false, fd, mut ec, mut kv, mut sc)?
+        }
+    } else {
+        for il in 0..cfg.n_phys {
+            n_blocks = run_layer(model, il, il, pos, tau, n_blocks, false, fd, mut ec, mut kv, mut sc)?
+        }
+    }
+
+    if !compute_logits {
+        return
+    }
+
+    // Output AttnRes mix + RMSNorm + lm_head + softcap
+    attn_res_mix(
+        sc.blocks[0..(n_blocks * d)],
+        n_blocks,
+        sc.cur,
+        d,
+        model.output_res_query,
+        1,
+        eps,
+        mut sc.norm_scratch,
+        mut sc.score_scratch,
+        mut sc.mix_out,
+    )
+    rms_norm(sc.mix_out[0..d], model.output_norm, eps, mut sc.cur)
+    dispatch_matvec_h(model.backend, model.output.ty, model.output.mtl_handle, model.output.data, 0, cfg.vocab_size_padded, d, sc.cur, mut sc.logits)
+
+    if cfg.final_logit_softcap > 0.0 {
+        let cap = cfg.final_logit_softcap
+        let inv = 1.0 / cap
+        for i in 0..cfg.vocab_size_unpadded {
+            sc.logits[i] = cap * tanh_f32(sc.logits[i] * inv)
+        }
+    }
+}
+
+pub fn forward_token(
+    model: InklingModel,
+    token_id: u64,
+    pos: u64,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    forward_token_opt(model, token_id, pos, true, fd, mut ec, mut kv, mut sc)?
+}
+

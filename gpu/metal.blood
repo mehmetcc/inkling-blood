@@ -32,6 +32,19 @@ extern service MetalHost {
         n_cols: u32,
         total_out: u32,
     ) -> i32 = "inkling_metal_gemv_batch"
+    fn moe_layer(
+        gu_ty: u32,
+        dn_ty: u32,
+        gu_handles: [u64],
+        dn_handles: [u64],
+        weights: [f32],
+        x_data: [f32],
+        mut out_data: [f32],
+        n_ff: u32,
+        d: u32,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+    ) -> i32 = "inkling_metal_moe_layer"
     fn concurrent_selfcheck() -> i32 = "inkling_metal_concurrent_selfcheck"
 }
 
@@ -40,12 +53,17 @@ fn metal_ty_code(ty: GgmlType) -> Option<u32> {
         GgmlType.F32 => .Some(0u32),
         GgmlType.F16 => .Some(1u32),
         GgmlType.Q4_0 => .Some(2u32),
+        GgmlType.Q5_0 => .Some(6u32),
         GgmlType.Q8_0 => .Some(8u32),
+        GgmlType.Q2_K => .Some(10u32),
         GgmlType.Q3_K => .Some(11u32),
         GgmlType.Q4_K => .Some(12u32),
         GgmlType.Q5_K => .Some(13u32),
         GgmlType.Q6_K => .Some(14u32),
+        GgmlType.IQ4_NL => .Some(20u32),
+        GgmlType.IQ4_XS => .Some(23u32),
         GgmlType.BF16 => .Some(30u32),
+        GgmlType.NVFP4 => .Some(40u32),
         _ => .None,
     }
 }
@@ -71,16 +89,9 @@ pub fn metal_concurrent_selfcheck() -> bool needs { MetalHost } {
 }
 
 /// Upload a weight matrix into a persistent unified-memory `MTLBuffer`.
-/// Returns 0 if Metal is unavailable or the quant type isn't GPU-accelerated.
 pub fn metal_register_matrix(ty: GgmlType, data: [u8], n_cols: u64) -> u64 needs { MetalHost } {
-    let .Some(_code) = metal_ty_code(ty) else {
-        return 0
-    }
-    let bs = ggml_block_size(ty)
-    if (n_cols % bs) != 0 {
-        return 0
-    }
-    if data.len() == 0 {
+    let .Some(_code) = metal_ty_code(ty) else { return 0 }
+    if (n_cols % ggml_block_size(ty)) != 0 || data.len() == 0 {
         return 0
     }
     MetalHost.register_buf(data)
@@ -95,15 +106,9 @@ pub fn metal_release_buffer(handle: u64) needs { MetalHost } {
 
 /// Dispatch GEMV directly against a persistent `MTLBuffer` handle.
 pub fn metal_matvec_handle(ty: GgmlType, w_handle: u64, n_rows: u64, n_cols: u64, x: [f32], mut out: [f32]) -> bool needs { MetalHost } {
-    if w_handle == 0 {
-        return false
-    }
-    let .Some(ty_code) = metal_ty_code(ty) else {
-        return false
-    }
-    if (n_cols % ggml_block_size(ty)) != 0 {
-        return false
-    }
+    if w_handle == 0 { return false }
+    let .Some(ty_code) = metal_ty_code(ty) else { return false }
+    if (n_cols % ggml_block_size(ty)) != 0 { return false }
     MetalHost.gemv_buf(ty_code, w_handle, x, mut out, n_rows.to_u32(), n_cols.to_u32()) == 1
 }
 
@@ -121,14 +126,45 @@ pub fn metal_matvec_batch(
     MetalHost.gemv_batch(tys, handles, rows, offs, x, mut out, n_cols.to_u32(), total_out.to_u32()) == 1
 }
 
+/// Dispatch ALL `k` active MoE experts (`gate_up -> SiTU -> down -> weighted_accum`)
+/// in a SINGLE Metal command buffer with ONE GPU wait!
+pub fn metal_moe_layer(
+    gu_ty: GgmlType,
+    dn_ty: GgmlType,
+    gu_handles: [u64],
+    dn_handles: [u64],
+    weights: [f32],
+    x: [f32],
+    mut out: [f32],
+    n_ff: u64,
+    d: u64,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) -> bool needs { MetalHost } {
+    let .Some(gu_code) = metal_ty_code(gu_ty) else { return false }
+    let .Some(dn_code) = metal_ty_code(dn_ty) else { return false }
+    if (d % ggml_block_size(gu_ty)) != 0 || (n_ff % ggml_block_size(dn_ty)) != 0 {
+        return false
+    }
+    MetalHost.moe_layer(
+        gu_code,
+        dn_code,
+        gu_handles,
+        dn_handles,
+        weights,
+        x,
+        mut out,
+        n_ff.to_u32(),
+        d.to_u32(),
+        situ_beta,
+        situ_linear_beta,
+    ) == 1
+}
+
 /// One-shot quantized/fp matvec on Metal GPU unified memory (copies `w_data`).
 pub fn metal_matvec(ty: GgmlType, w_data: [u8], n_rows: u64, n_cols: u64, x: [f32], mut out: [f32]) -> bool needs { MetalHost } {
-    let .Some(ty_code) = metal_ty_code(ty) else {
-        return false
-    }
-    if (n_cols % ggml_block_size(ty)) != 0 {
-        return false
-    }
+    let .Some(ty_code) = metal_ty_code(ty) else { return false }
+    if (n_cols % ggml_block_size(ty)) != 0 { return false }
     MetalHost.gemv(ty_code, w_data, x, mut out, n_rows.to_u32(), n_cols.to_u32()) == 1
 }
 

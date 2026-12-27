@@ -1,6 +1,6 @@
 namespace inkling
 
-test "metal bridge all 9 quant kernels match cpu" {
+test "metal bridge all 14 quant kernels match cpu" {
     provide { MetalHost } {
         if !metal_available() {
             assert true
@@ -68,14 +68,74 @@ test "metal bridge all 9 quant kernels match cpu" {
             assert approx_eq(out_cpu[r], out_gpu[r], 0.005)
         }
 
-        // Test all four K-quants (Q4_K, Q3_K, Q5_K, Q6_K) on 8x256 superblocks!
+        // 6) Q5_0 (22 B / 32)
+        let b50 = make_zero_bytes(n_rows * (n_cols / 32) * 22)
+        for r in 0..n_rows {
+            for bi in 0..(n_cols / 32) {
+                let off = (r * (n_cols / 32) + bi) * 22
+                write_f16_le(mut b50, off, 0.15 + r.to_f32() * 0.02)
+                for j in 2..22u64 { b50[off + j] = ((r * 17 + bi * 31 + j * 13 + 7) & 0xFF).to_u8() }
+            }
+        }
+        matvec_typed(GgmlType.Q5_0, b50, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.Q5_0, b50, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.01)
+        }
+
+        // 7) IQ4_NL (18 B / 32)
+        let bi4 = make_zero_bytes(n_rows * (n_cols / 32) * 18)
+        for r in 0..n_rows {
+            for bi in 0..(n_cols / 32) {
+                let off = (r * (n_cols / 32) + bi) * 18
+                write_f16_le(mut bi4, off, 0.02 + r.to_f32() * 0.003)
+                for j in 2..18u64 { bi4[off + j] = ((r * 23 + bi * 19 + j * 11 + 5) & 0xFF).to_u8() }
+            }
+        }
+        matvec_typed(GgmlType.IQ4_NL, bi4, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.IQ4_NL, bi4, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.02)
+        }
+
+        // 8) NVFP4 (36 B / 64)
+        let bnv = make_zero_bytes(n_rows * (n_cols / 64) * 36)
+        for r in 0..n_rows {
+            let off = r * 36
+            bnv[off + 0] = 0x30
+            bnv[off + 1] = 0x34
+            bnv[off + 2] = 0x38
+            bnv[off + 3] = 0x3C
+            for j in 0..32u64 { bnv[off + 4 + j] = ((r * 29 + j * 17 + 3) & 0xFF).to_u8() }
+        }
+        matvec_typed(GgmlType.NVFP4, bnv, 0, n_rows, n_cols, x, mut out_cpu)
+        assert metal_matvec(GgmlType.NVFP4, bnv, n_rows, n_cols, x, mut out_gpu)
+        for r in 0..n_rows {
+            assert approx_eq(out_cpu[r], out_gpu[r], 0.01)
+        }
+
+        // Test all six 256-elem super-block quants (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS) on 8x256!
         let kr: u64 = 8
         let kc: u64 = 256
         let kx = make_f32_vec(kc, 0.77)
         let kcpu = zeros_f32(kr)
         let kgpu = zeros_f32(kr)
 
-        // 6) Q4_K (144 B / 256)
+        // 9) Q2_K (84 B / 256)
+        let b2k = make_zero_bytes(kr * 84)
+        for r in 0..kr {
+            let off = r * 84
+            for j in 0..80u64 { b2k[off + j] = ((r * 13 + j * 29 + 5) & 0xFF).to_u8() }
+            write_f16_le(mut b2k, off + 80, 0.12 + r.to_f32() * 0.02)
+            write_f16_le(mut b2k, off + 82, 0.05)
+        }
+        matvec_typed(GgmlType.Q2_K, b2k, 0, kr, kc, kx, mut kcpu)
+        assert metal_matvec(GgmlType.Q2_K, b2k, kr, kc, kx, mut kgpu)
+        for r in 0..kr {
+            assert approx_eq(kcpu[r], kgpu[r], 0.05)
+        }
+
+        // 10) Q4_K (144 B / 256)
         let b4k = make_zero_bytes(kr * 144)
         for r in 0..kr {
             let off = r * 144
@@ -117,7 +177,7 @@ test "metal bridge all 9 quant kernels match cpu" {
             assert approx_eq(kcpu[r], kgpu[r], 0.05)
         }
 
-        // 9) Q6_K (210 B / 256)
+        // 13) Q6_K (210 B / 256)
         let b6k = make_zero_bytes(kr * 210)
         for r in 0..kr {
             let off = r * 210
@@ -129,6 +189,79 @@ test "metal bridge all 9 quant kernels match cpu" {
         for r in 0..kr {
             assert approx_eq(kcpu[r], kgpu[r], 0.05)
         }
+
+        // 14) IQ4_XS (136 B / 256)
+        let bxs = make_zero_bytes(kr * 136)
+        for r in 0..kr {
+            let off = r * 136
+            write_f16_le(mut bxs, off, 0.01 + r.to_f32() * 0.002)
+            for j in 2..136u64 { bxs[off + j] = ((r * 41 + j * 23 + 11) & 0xFF).to_u8() }
+        }
+        matvec_typed(GgmlType.IQ4_XS, bxs, 0, kr, kc, kx, mut kcpu)
+        assert metal_matvec(GgmlType.IQ4_XS, bxs, kr, kc, kx, mut kgpu)
+        for r in 0..kr {
+            assert approx_eq(kcpu[r], kgpu[r], 0.05)
+        }
+    }
+}
+
+test "metal fused moe layer matches cpu with zero leaks" {
+    provide { MetalHost } {
+        if !metal_available() {
+            assert true
+            return
+        }
+        let base_live = metal_live_count()
+        let base_bytes = metal_live_bytes()
+        let d: u64 = 64
+        let n_ff: u64 = 64
+        let top_k: u64 = 4
+        let x = make_f32_vec(d, 0.31)
+        let ws: Vec<f32> = [0.4, 0.3, 0.2, 0.1]
+
+        let gu_raws: Vec<Vec<u8>> = []
+        let dn_raws: Vec<Vec<u8>> = []
+        let gu_hs: Vec<u64> = []
+        let dn_hs: Vec<u64> = []
+        for k in 0..top_k {
+            let gu = expert_bytes_seeded(2 * n_ff, d, 1, 1.5 + k.to_f32() * 2.3, 0.2, GgmlType.NVFP4)
+            let dn = expert_bytes_seeded(d, n_ff, 1, 4.1 + k.to_f32() * 1.9, 0.2, GgmlType.NVFP4)
+            gu_hs.push(metal_register_matrix(GgmlType.NVFP4, gu, d))
+            dn_hs.push(metal_register_matrix(GgmlType.NVFP4, dn, n_ff))
+            gu_raws.push(move gu)
+            dn_raws.push(move dn)
+        }
+
+        // CPU reference
+        let out_cpu = zeros_f32(d)
+        let gu_tmp = zeros_f32(2 * n_ff)
+        let act_tmp = zeros_f32(n_ff)
+        let dn_tmp = zeros_f32(d)
+        for k in 0..top_k {
+            matvec_typed(GgmlType.NVFP4, gu_raws[k], 0, 2 * n_ff, d, x, mut gu_tmp)
+            for j in 0..n_ff {
+                act_tmp[j] = situ_pair(gu_tmp[j], gu_tmp[n_ff + j], 4.0, 25.0)
+            }
+            matvec_typed(GgmlType.NVFP4, dn_raws[k], 0, d, n_ff, act_tmp, mut dn_tmp)
+            for j in 0..d {
+                out_cpu[j] = std.f32.fma(ws[k], dn_tmp[j], out_cpu[j])
+            }
+        }
+
+        // Fused single-command-buffer Metal MoE layer
+        let out_gpu = zeros_f32(d)
+        assert metal_moe_layer(GgmlType.NVFP4, GgmlType.NVFP4, gu_hs, dn_hs, ws, x, mut out_gpu, n_ff, d, 4.0, 25.0)
+
+        for k in 0..top_k {
+            metal_release_buffer(gu_hs[k])
+            metal_release_buffer(dn_hs[k])
+        }
+
+        for j in 0..d {
+            assert approx_eq(out_cpu[j], out_gpu[j], 0.05)
+        }
+        assert metal_live_count() == base_live
+        assert metal_live_bytes() == base_bytes
     }
 }
 
@@ -287,6 +420,68 @@ test "e2e inkling2_loop metal single-copy batched matches cpu with zero leaks" {
     provide { std.sys.Host, MetalHost } {
         let ok = try {
             run_metal_e2e_matches_cpu()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+fn run_metal_nvfp4_e2e() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    if !metal_available() {
+        return true
+    }
+    let tmp = std.r#test.TempDir.with_prefix("inkling_nvfp4_")?
+    defer {
+        close_tempdir_quiet(move tmp)
+    }
+    let path = tmp.join("nvfp4.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.NVFP4)?
+
+    let base_count = metal_live_count()
+    let base_bytes = metal_live_bytes()
+
+    let m_cpu = load_inkling_model(path, BackendKind.Cpu)?
+    let m_mtl = load_inkling_model(path, BackendKind.Metal)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let ec1 = expert_cache_new(m_cpu.expert_descs, m_cpu.streamed_expert_total_bytes)
+    let kv1 = kv_cache_new(m_cpu.cfg, 64, KvQuantMode.Q8_0)
+    let sc1 = scratch_new(m_cpu.cfg, 64)
+
+    // Strict streaming cap of 4 slabs (enough for top_k=2 fused GPU MoE, still forces evictions!)
+    let one_slab = m_mtl.expert_descs[0].gate_up_stride_bytes + m_mtl.expert_descs[0].down_stride_bytes
+    let ec2 = expert_cache_new_with_metal(m_mtl.expert_descs, one_slab * 4, true)
+    let kv2 = kv_cache_new(m_mtl.cfg, 64, KvQuantMode.Q8_0)
+    let sc2 = scratch_new(m_mtl.cfg, 64)
+
+    forward_token(m_cpu, 0, 0, fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m_mtl, 0, 0, fd, mut ec2, mut kv2, mut sc2)?
+    forward_token(m_cpu, 4, 1, fd, mut ec1, mut kv1, mut sc1)?
+    forward_token(m_mtl, 4, 1, fd, mut ec2, mut kv2, mut sc2)?
+
+    let had_evict = ec2.evictions > 0 && ec2.resident_bytes <= one_slab * 4
+    ec2.release_metal()
+    m_mtl.release_metal()
+
+    let max_d: f32 = 0.0
+    for i in 0..m_cpu.cfg.vocab_size_unpadded {
+        let diff = std.f32.abs(sc1.logits[i] - sc2.logits[i])
+        if diff > max_d {
+            max_d = diff
+        }
+    }
+    max_d < 0.05 && had_evict && metal_live_count() == base_count && metal_live_bytes() == base_bytes
+}
+
+test "e2e inkling2_loop nvfp4 fused metal moe with eviction matches cpu" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_metal_nvfp4_e2e()?
         } catch {
             std.sys.IoError { .. } => false,
             GgufError { .. } => false,

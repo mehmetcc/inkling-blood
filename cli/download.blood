@@ -1,0 +1,74 @@
+namespace inkling
+
+fn default_model_repo(quant: str) -> str {
+    if quant == "nvfp4" || quant == "NVFP4" {
+        "ggml-org/Inkling-2-Mini-GGUF"
+    } else {
+        "unsloth/Inkling-2-Mini-GGUF"
+    }
+}
+
+fn default_model_file(quant: str) -> str {
+    if quant == "q3" || quant == "Q3" {
+        "Inkling-2-Mini-UD-Q3_K_XL.gguf"
+    } else if quant == "iq4" || quant == "IQ4" {
+        "Inkling-2-Mini-UD-IQ4_XS.gguf"
+    } else if quant == "nvfp4" || quant == "NVFP4" {
+        "Inkling-2-Mini-NVFP4.gguf"
+    } else {
+        "Inkling-2-Mini-UD-Q4_K_M.gguf"
+    }
+}
+
+fn default_model_path(quant: str) -> str {
+    std.path.join("models", default_model_file(quant))
+}
+
+fn download_model_if_missing(
+    dest_path: str,
+    repo: str,
+    file: str,
+    dry_run: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.sys.Fs.exists(dest_path)? {
+        print_line("Model already present: $dest_path")?
+        return
+    }
+    let url = "https://huggingface.co/$repo/resolve/main/$file"
+    if dry_run {
+        print_line("dry-run: would download")?
+        print_line("  url:  $url")?
+        print_line("  dest: $dest_path")?
+        return
+    }
+    let parent = std.path.parent(dest_path) catch {
+        std.NotFound { .. } => ".",
+    }
+    if parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let part_path = "$dest_path.part"
+    print_line("Downloading $file from $repo...")?
+    print_line("  url:  $url")?
+    print_line("  dest: $dest_path")?
+    let curl_cmd = std.sys.Command {
+        program: "curl",
+        args: ["-fL", "-C", "-", "--progress-bar", url, "-o", part_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(curl_cmd)?
+    let mv_cmd = std.sys.Command {
+        program: "mv",
+        args: [part_path.clone(), dest_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(mv_cmd)?
+    print_line("done: $dest_path")?
+}
+

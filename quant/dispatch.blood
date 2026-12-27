@@ -1,0 +1,82 @@
+namespace inkling
+
+/// Dispatch fused dot product for a single matrix row of `x.len()` elements.
+pub fn dot_row_typed(ty: GgmlType, data: [u8], row_off: u64, x: [f32]) -> f32 {
+    match ty {
+        GgmlType.F32 => dot_f32_row(data, row_off, x),
+        GgmlType.F16 => dot_f16_row(data, row_off, x),
+        GgmlType.BF16 => dot_bf16_row(data, row_off, x),
+        GgmlType.Q4_0 => dot_q4_0_row(data, row_off, x),
+        GgmlType.Q5_0 => dot_q5_0_row(data, row_off, x),
+        GgmlType.Q8_0 => dot_q8_0_row(data, row_off, x),
+        GgmlType.Q2_K => dot_q2_k_row(data, row_off, x),
+        GgmlType.Q3_K => dot_q3_k_row(data, row_off, x),
+        GgmlType.Q4_K => dot_q4_k_row(data, row_off, x),
+        GgmlType.Q5_K => dot_q5_k_row(data, row_off, x),
+        GgmlType.Q6_K => dot_q6_k_row(data, row_off, x),
+        GgmlType.IQ4_NL => dot_iq4_nl_row(data, row_off, x),
+        GgmlType.IQ4_XS => dot_iq4_xs_row(data, row_off, x),
+        GgmlType.NVFP4 => dot_nvfp4_row(data, row_off, x),
+        GgmlType.Unknown => 0.0,
+    }
+}
+
+/// Matrix-vector multiply: `out[r] = dot(W[r, :], x)` for `r in 0..n_rows`.
+/// `w_data` is stored row-major with `n_cols` elements per row (matching GGUF `{n_cols, n_rows}`).
+pub fn matvec_typed(ty: GgmlType, w_data: [u8], w_off: u64, n_rows: u64, n_cols: u64, x: [f32], mut out: [f32]) {
+    let rb = ggml_row_bytes(ty, n_cols)
+    for r in 0..n_rows {
+        out[r] = dot_row_typed(ty, w_data, w_off + r * rb, x)
+    }
+}
+
+/// Decode a single embedding row into `out`.
+pub fn load_row_typed(ty: GgmlType, data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    match ty {
+        GgmlType.F32 => {
+            for i in 0..n_cols { out[i] = read_f32_le(data, row_off + i * 4) }
+        },
+        GgmlType.F16 => {
+            for i in 0..n_cols { out[i] = read_f16_le(data, row_off + i * 2) }
+        },
+        GgmlType.BF16 => {
+            for i in 0..n_cols { out[i] = read_bf16_le(data, row_off + i * 2) }
+        },
+        GgmlType.Q8_0 => {
+            let n_blocks = n_cols / 32
+            for bi in 0..n_blocks {
+                let b_off = row_off + bi * 34
+                let d = read_f16_le(data, b_off)
+                let d_off = bi * 32
+                for i in 0..32u64 {
+                    out[d_off + i] = read_i8(data, b_off + 2 + i).to_f32() * d
+                }
+            }
+        },
+        GgmlType.Q4_0 => {
+            let n_blocks = n_cols / 32
+            for bi in 0..n_blocks {
+                let b_off = row_off + bi * 18
+                let d = read_f16_le(data, b_off)
+                let d_off = bi * 32
+                for i in 0..16u64 {
+                    let byte = data[b_off + 2 + i]
+                    out[d_off + i] = ((byte & 0x0F).to_i32() - 8).to_f32() * d
+                    out[d_off + i + 16] = ((byte >> 4).to_i32() - 8).to_f32() * d
+                }
+            }
+        },
+        GgmlType.Q5_0 => dequant_q5_0_row(data, row_off, n_cols, mut out),
+        GgmlType.Q2_K => dequant_q2_k_row(data, row_off, n_cols, mut out),
+        GgmlType.Q3_K => dequant_q3_k_row(data, row_off, n_cols, mut out),
+        GgmlType.Q4_K => dequant_q4_k_row(data, row_off, n_cols, mut out),
+        GgmlType.Q5_K => dequant_q5_k_row(data, row_off, n_cols, mut out),
+        GgmlType.Q6_K => dequant_q6_k_row(data, row_off, n_cols, mut out),
+        GgmlType.IQ4_NL => dequant_iq4_nl_row(data, row_off, n_cols, mut out),
+        GgmlType.IQ4_XS => dequant_iq4_xs_row(data, row_off, n_cols, mut out),
+        GgmlType.NVFP4 => dequant_nvfp4_row(data, row_off, n_cols, mut out),
+        GgmlType.Unknown => {
+            for i in 0..n_cols { out[i] = 0.0 }
+        },
+    }
+}

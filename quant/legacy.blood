@@ -1,0 +1,201 @@
+namespace inkling
+
+// ============================================================================
+// Float & small-block quantized dot products and row decoders:
+// F32, F16, BF16, Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4
+// ============================================================================
+
+@inline
+pub fn dot_f32_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n = x.len()
+    let acc0: f32 = 0.0
+    let acc1: f32 = 0.0
+    let acc2: f32 = 0.0
+    let acc3: f32 = 0.0
+    let i: u64 = 0
+    while i + 4 <= n {
+        acc0 = std.f32.fma(read_f32_le(row_bytes, row_off + i * 4), x[i], acc0)
+        acc1 = std.f32.fma(read_f32_le(row_bytes, row_off + (i + 1) * 4), x[i + 1], acc1)
+        acc2 = std.f32.fma(read_f32_le(row_bytes, row_off + (i + 2) * 4), x[i + 2], acc2)
+        acc3 = std.f32.fma(read_f32_le(row_bytes, row_off + (i + 3) * 4), x[i + 3], acc3)
+        i += 4
+    }
+    let acc = (acc0 + acc1) + (acc2 + acc3)
+    while i < n {
+        acc = std.f32.fma(read_f32_le(row_bytes, row_off + i * 4), x[i], acc)
+        i += 1
+    }
+    acc
+}
+
+@inline
+pub fn dot_f16_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let acc: f32 = 0.0
+    for i in 0..x.len() {
+        acc = std.f32.fma(read_f16_le(row_bytes, row_off + i * 2), x[i], acc)
+    }
+    acc
+}
+
+@inline
+pub fn dot_bf16_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let acc: f32 = 0.0
+    for i in 0..x.len() {
+        acc = std.f32.fma(read_bf16_le(row_bytes, row_off + i * 2), x[i], acc)
+    }
+    acc
+}
+
+@inline
+pub fn dot_q8_0_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 32
+    let total: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 34
+        let d = read_f16_le(row_bytes, b_off)
+        let x_off = bi * 32
+        let bsum: f32 = 0.0
+        for i in 0..32u64 {
+            bsum = std.f32.fma(read_i8(row_bytes, b_off + 2 + i).to_f32(), x[x_off + i], bsum)
+        }
+        total = std.f32.fma(bsum, d, total)
+    }
+    total
+}
+
+@inline
+pub fn dot_q4_0_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 32
+    let total: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 18
+        let d = read_f16_le(row_bytes, b_off)
+        let x_off = bi * 32
+        let bsum: f32 = 0.0
+        for i in 0..16u64 {
+            let byte = row_bytes[b_off + 2 + i]
+            let q0 = (byte & 0x0F).to_i32() - 8
+            let q1 = (byte >> 4).to_i32() - 8
+            bsum = std.f32.fma(q0.to_f32(), x[x_off + i], bsum)
+            bsum = std.f32.fma(q1.to_f32(), x[x_off + i + 16], bsum)
+        }
+        total = std.f32.fma(bsum, d, total)
+    }
+    total
+}
+
+/// Fused `Q5_0` dot product (22 bytes per 32 elements: d[f16], qh[4], qs[16]).
+pub fn dot_q5_0_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 32
+    let total: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 22
+        let d = read_f16_le(row_bytes, b_off)
+        let qh = read_u32_le(row_bytes, b_off + 2)
+        let x_off = bi * 32
+        let bsum: f32 = 0.0
+        for j in 0..16u64 {
+            let bv = row_bytes[b_off + 6 + j]
+            let xh0 = (((qh >> j.to_u32()) << 4) & 0x10).to_i32()
+            let xh1 = ((qh >> (j + 12).to_u32()) & 0x10).to_i32()
+            let q0 = ((bv & 0x0F).to_i32() | xh0) - 16
+            let q1 = ((bv >> 4).to_i32() | xh1) - 16
+            bsum = std.f32.fma(q0.to_f32(), x[x_off + j], bsum)
+            bsum = std.f32.fma(q1.to_f32(), x[x_off + j + 16], bsum)
+        }
+        total = std.f32.fma(bsum, d, total)
+    }
+    total
+}
+
+pub fn dequant_q5_0_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 32
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 22
+        let d = read_f16_le(data, b_off)
+        let qh = read_u32_le(data, b_off + 2)
+        let o_off = bi * 32
+        for j in 0..16u64 {
+            let bv = data[b_off + 6 + j]
+            let xh0 = (((qh >> j.to_u32()) << 4) & 0x10).to_i32()
+            let xh1 = ((qh >> (j + 12).to_u32()) & 0x10).to_i32()
+            out[o_off + j] = (((bv & 0x0F).to_i32() | xh0) - 16).to_f32() * d
+            out[o_off + j + 16] = (((bv >> 4).to_i32() | xh1) - 16).to_f32() * d
+        }
+    }
+}
+
+/// Fused `IQ4_NL` dot product (18 bytes per 32 elements: d[f16], qs[16]).
+pub fn dot_iq4_nl_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 32
+    let total: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 18
+        let d = read_f16_le(row_bytes, b_off)
+        let x_off = bi * 32
+        let bsum: f32 = 0.0
+        for j in 0..16u64 {
+            let bv = row_bytes[b_off + 2 + j]
+            bsum = std.f32.fma(iq4nl_val(bv & 0x0F), x[x_off + j], bsum)
+            bsum = std.f32.fma(iq4nl_val(bv >> 4), x[x_off + j + 16], bsum)
+        }
+        total = std.f32.fma(bsum, d, total)
+    }
+    total
+}
+
+pub fn dequant_iq4_nl_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 32
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 18
+        let d = read_f16_le(data, b_off)
+        let o_off = bi * 32
+        for j in 0..16u64 {
+            let bv = data[b_off + 2 + j]
+            out[o_off + j] = iq4nl_val(bv & 0x0F) * d
+            out[o_off + j + 16] = iq4nl_val(bv >> 4) * d
+        }
+    }
+}
+
+/// Fused `NVFP4` dot product (36 bytes per 64 elements: d[4] UE4M3, qs[32] packed E2M1).
+/// Native format for Inkling 2 Mini MoE experts in `UD-Q4_K_M`, `UD-IQ4_XS`, and `ggml-org/NVFP4`.
+pub fn dot_nvfp4_row(row_bytes: [u8], row_off: u64, x: [f32]) -> f32 {
+    let n_blocks = x.len() / 64
+    let total: f32 = 0.0
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 36
+        let x_base = bi * 64
+        for s in 0..4u64 {
+            let d = ue4m3_to_f32(row_bytes[b_off + s])
+            let qs_off = b_off + 4 + s * 8
+            let xb = x_base + s * 16
+            let sub_sum: f32 = 0.0
+            for j in 0..8u64 {
+                let bv = row_bytes[qs_off + j]
+                sub_sum = std.f32.fma(nvfp4_val(bv & 0x0F), x[xb + j], sub_sum)
+                sub_sum = std.f32.fma(nvfp4_val(bv >> 4), x[xb + j + 8], sub_sum)
+            }
+            total = std.f32.fma(sub_sum, d, total)
+        }
+    }
+    total
+}
+
+pub fn dequant_nvfp4_row(data: [u8], row_off: u64, n_cols: u64, mut out: [f32]) {
+    let n_blocks = n_cols / 64
+    for bi in 0..n_blocks {
+        let b_off = row_off + bi * 36
+        let o_base = bi * 64
+        for s in 0..4u64 {
+            let d = ue4m3_to_f32(data[b_off + s])
+            let qs_off = b_off + 4 + s * 8
+            let ob = o_base + s * 16
+            for j in 0..8u64 {
+                let bv = data[qs_off + j]
+                out[ob + j] = nvfp4_val(bv & 0x0F) * d
+                out[ob + j + 8] = nvfp4_val(bv >> 4) * d
+            }
+        }
+    }
+}

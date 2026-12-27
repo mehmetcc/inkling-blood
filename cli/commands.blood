@@ -1,0 +1,348 @@
+namespace inkling
+
+fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn fmt_mb(bytes: u64) -> str {
+    let mb = bytes.to_f64() / (1024.0 * 1024.0)
+    let whole = mb.to_u64()
+    let frac = ((mb - whole.to_f64()) * 10.0).to_u64()
+    "${whole}.${frac} MB"
+}
+
+fn fmt_gb(bytes: u64) -> str {
+    let gb = bytes.to_f64() / (1024.0 * 1024.0 * 1024.0)
+    let whole = gb.to_u64()
+    let frac = ((gb - whole.to_f64()) * 100.0).to_u64()
+    let pad = if frac < 10 { "0" } else { "" }
+    "${whole}.${pad}${frac} GB"
+}
+
+fn print_budget_report_val(label: str, cfg: InklingConfig, b: MemoryBudget, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("Inkling Budget Report (${cfg.arch}) [$label]")?
+    print_line("  Target RAM:            ${ram_gb} GB (OS reserve: ${fmt_gb(b.os_reserve_bytes)})")?
+    print_line("  Layers:                ${cfg.n_phys} phys -> ${cfg.n_slots()} logical slots (${cfg.loop_cfg.n_passes}x loop on [${cfg.loop_cfg.core_start}..${cfg.loop_cfg.core_end}))")?
+    print_line("  Context / KV mode:     ${ctx_len} tokens / ${kv_mode_name(kv_mode)}")?
+    print_line("  Pinned weights:        ${fmt_gb(b.pinned_weight_bytes)} (${fmt_mb(b.pinned_weight_bytes)})")?
+    print_line("  MoE experts total:     ${fmt_gb(b.streamed_expert_total_bytes)}")?
+    print_line("  Expert cache budget:   ${fmt_gb(b.expert_cache_budget_bytes)} (${b.pct_experts_cached.to_u64()}% cached, ~${b.experts_per_layer_fit}/${cfg.n_experts} experts/layer)")?
+    print_line("  KV cache (SWA ring):   ${fmt_mb(b.kv_swa_bytes)}")?
+    print_line("  KV cache (Full paged): ${fmt_mb(b.kv_full_bytes)}")?
+    print_line("  KV cache TOTAL:        ${fmt_mb(b.kv_total_bytes)} (naive 48L F32: ${fmt_gb(b.kv_naive_f32_bytes)})")?
+    print_line("  Short-conv state:      ${fmt_mb(b.conv_state_bytes)}")?
+    print_line("  Scratch buffers:       ${fmt_mb(b.scratch_bytes)}")?
+    print_line("  Fits all in RAM:       ${b.fits_all_in_ram}")?
+    print_line("  Fits with streaming:   ${b.fits_streaming}")?
+}
+
+fn print_budget_report(cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode, metal: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Single-copy Apple Silicon unified memory: 1x weight residency on both CPU and Metal
+    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, 56, 56)
+    let label = if metal { "4-bit preset estimate, unified Metal 1x" } else { "4-bit preset estimate, CPU" }
+    print_budget_report_val(label, cfg, b, ram_gb, ctx_len, kv_mode)?
+}
+
+fn cmd_inspect(path: str) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
+    let idx = gguf_open(path)?
+    let cfg = parse_inkling_config(idx)?
+    print_line("Model:        $path")?
+    print_line("GGUF version: ${idx.version} (${idx.tensor_order.len()} tensors, ${fmt_mb(idx.file_size)})")?
+    print_line("Architecture: ${cfg.arch}")?
+    print_line("Hidden dim:   ${cfg.n_embd}")?
+    print_line("Layers:       ${cfg.n_phys} phys -> ${cfg.n_slots()} logical slots")?
+    if cfg.loop_cfg.enabled {
+        print_line("Loop core:    [${cfg.loop_cfg.core_start}, ${cfg.loop_cfg.core_end}) x ${cfg.loop_cfg.n_passes} passes (gate_rank=${cfg.loop_cfg.gate_rank})")?
+    }
+    print_line("Attention:    ${cfg.n_head} Q / ${cfg.n_head_kv} KV heads, head_dim=${cfg.head_dim}, SWA=${cfg.sliding_window}, d_rel=${cfg.n_relative}")?
+    print_line("MoE:          ${cfg.n_experts} experts, top-${cfg.n_expert_used}, ff=${cfg.n_ff_exp}")?
+    print_line("Vocab:        ${cfg.vocab_size_unpadded} unpadded / ${cfg.vocab_size_padded} padded")?
+}
+
+fn run_inference(
+    path: str,
+    prompt: str,
+    max_tokens: u64,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    kv_mode: KvQuantMode,
+    backend: BackendKind,
+    sampler_cfg: SamplerConfig,
+) -> str needs { std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
+    let t0 = std.perf.now_ns()
+    let model = load_inkling_model(path, backend)?
+    defer { model.release_metal() }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let budget_bytes = if expert_cache_mb > 0 {
+        expert_cache_mb * 1024 * 1024
+    } else {
+        model.streamed_expert_total_bytes
+    }
+    let use_metal = backend == BackendKind.Metal
+    let ec = if use_metal {
+        expert_cache_new_with_metal(model.expert_descs, budget_bytes, true)
+    } else {
+        expert_cache_new(model.expert_descs, budget_bytes)
+    }
+    if budget_bytes < ec.min_slab_bytes && model.expert_descs.len() > 0 {
+        fail GgufError { msg: "expert cache budget ($budget_bytes bytes) is smaller than minimum expert slab (${ec.min_slab_bytes} bytes)" }
+    }
+    defer {
+        ec.release_metal()
+    }
+    let kv = kv_cache_new(model.cfg, ctx_len, kv_mode)
+    let sc = scratch_new(model.cfg, ctx_len)
+
+    let prompt_ids = model.tokenizer.encode(prompt)
+    if prompt_ids.len() == 0 {
+        prompt_ids.push(0)
+    }
+    if prompt_ids.len() > ctx_len {
+        fail GgufError { msg: "prompt length (${prompt_ids.len()} tokens) exceeds --ctx ($ctx_len)" }
+    }
+    let t_load = std.perf.now_ns()
+
+    // Prefill: only compute lm_head logits on the final prompt token
+    let pos: u64 = 0
+    for i in 0..prompt_ids.len() {
+        let is_last = (i + 1) == prompt_ids.len()
+        forward_token_opt(model, prompt_ids[i], pos, is_last, fd, mut ec, mut kv, mut sc)?
+        pos += 1
+    }
+    let t_prefill = std.perf.now_ns()
+
+    let rng = sampler_cfg.seed
+    let gen_ids: Vec<u64> = []
+    let t_gen_start = t_prefill
+    for _t in 0..max_tokens {
+        if pos >= ctx_len {
+            break
+        }
+        let (next_id, next_rng) = sample_logits(sc.logits, model.cfg.vocab_size_unpadded, sampler_cfg, rng)
+        rng = next_rng
+        if next_id == model.tokenizer.eos_id {
+            break
+        }
+        gen_ids.push(next_id)
+        forward_token(model, next_id, pos, fd, mut ec, mut kv, mut sc)?
+        pos += 1
+    }
+    let t_end = std.perf.now_ns()
+    let load_ms = (t_load - t0) / 1000000
+    let prefill_ms = (t_prefill - t_load) / 1000000
+    let gen_ms = (t_end - t_gen_start) / 1000000
+    let tok_s = if gen_ms > 0 { (gen_ids.len().to_f64() * 1000.0) / gen_ms.to_f64() } else { 0.0 }
+    let st = ec.stats()
+    let total_req = st.hits + st.misses
+    let hit_pct = if total_req > 0 { (st.hits * 100) / total_req } else { 0 }
+
+    let completion = model.tokenizer.decode(gen_ids)
+    print_line("Output: $completion")?
+    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_s.to_u64()} tok/s)")?
+    print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}")?
+    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)}")?
+    completion
+}
+
+fn bench_one_shape(name: str, ty: GgmlType, n_rows: u64, n_cols: u64, iters: u64, use_metal: bool) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let rb = ggml_row_bytes(ty, n_cols)
+    let total_bytes = n_rows * rb
+    let raw = make_zero_bytes(total_bytes)
+    // Seed non-zero weights so shaders do real arithmetic
+    let stride: u64 = if total_bytes > 4096 { total_bytes / 4096 } else { 1 }
+    let idx: u64 = 0
+    while idx < total_bytes {
+        raw[idx] = ((idx * 17 + 3) & 0xFF).to_u8()
+        idx += stride
+    }
+    let x = zeros_f32(n_cols)
+    for i in 0..n_cols {
+        x[i] = std.f32.sin(i.to_f32() * 0.13) * 0.25
+    }
+    let out = zeros_f32(n_rows)
+
+    let h: u64 = if use_metal { metal_register_matrix(ty, raw, n_cols) } else { 0 }
+    defer {
+        metal_release_buffer(h)
+    }
+
+    // Warmup
+    if use_metal && h != 0 {
+        let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+    } else {
+        matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+    }
+
+    let t0 = std.perf.now_ns()
+    for _it in 0..iters {
+        if use_metal && h != 0 {
+            let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+        } else {
+            matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let ms_per = elapsed_ns.to_f64() / (iters.to_f64() * 1000000.0)
+    let gb_s = if elapsed_ns > 0 {
+        (total_bytes.to_f64() * iters.to_f64()) / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let ms_w = ms_per.to_u64()
+    let ms_f = ((ms_per - ms_w.to_f64()) * 100.0).to_u64()
+    let pad_ms = if ms_f < 10 { "0" } else { "" }
+    let bw_w = gb_s.to_u64()
+    let bw_f = ((gb_s - bw_w.to_f64()) * 10.0).to_u64()
+    let _ = out[0].black_box()
+    print_line("  $name (${ggml_type_name(ty)}, ${n_rows}x${n_cols}, ${fmt_mb(total_bytes)}): ${ms_w}.${pad_ms}${ms_f} ms/op (${bw_w}.${bw_f} GB/s)")?
+}
+
+fn bench_moe_layer(name: str, ty: GgmlType, top_k: u64, d: u64, n_ff: u64, iters: u64, use_metal: bool) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let gu_bytes = (2 * n_ff) * ggml_row_bytes(ty, d)
+    let dn_bytes = d * ggml_row_bytes(ty, n_ff)
+    let per_exp_bytes = gu_bytes + dn_bytes
+    let total_bytes = per_exp_bytes * top_k
+
+    let gu_raw = make_zero_bytes(gu_bytes)
+    let dn_raw = make_zero_bytes(dn_bytes)
+    let s1: u64 = if gu_bytes > 2048 { gu_bytes / 2048 } else { 1 }
+    let i: u64 = 0
+    while i < gu_bytes {
+        gu_raw[i] = ((i * 17 + 5) & 0xFF).to_u8()
+        i += s1
+    }
+    let s2: u64 = if dn_bytes > 2048 { dn_bytes / 2048 } else { 1 }
+    i = 0
+    while i < dn_bytes {
+        dn_raw[i] = ((i * 23 + 9) & 0xFF).to_u8()
+        i += s2
+    }
+
+    let x = zeros_f32(d)
+    for j in 0..d {
+        x[j] = std.f32.sin(j.to_f32() * 0.11) * 0.25
+    }
+    let out = zeros_f32(d)
+    let weights = zeros_f32(top_k)
+    for k in 0..top_k {
+        weights[k] = 1.0 / top_k.to_f32()
+    }
+
+    if !use_metal {
+        let gu_out = zeros_f32(2 * n_ff)
+        let act = zeros_f32(n_ff)
+        let dn_out = zeros_f32(d)
+        let t0 = std.perf.now_ns()
+        for _it in 0..iters {
+            for j in 0..d { out[j] = 0.0 }
+            for k in 0..top_k {
+                matvec_typed(ty, gu_raw, 0, 2 * n_ff, d, x, mut gu_out)
+                for j in 0..n_ff { act[j] = situ_pair(gu_out[j], gu_out[n_ff + j], 4.0, 25.0) }
+                matvec_typed(ty, dn_raw, 0, d, n_ff, act, mut dn_out)
+                for j in 0..d { out[j] = std.f32.fma(weights[k], dn_out[j], out[j]) }
+            }
+        }
+        let ns = std.perf.now_ns() - t0
+        let ms = ns.to_f64() / (iters.to_f64() * 1000000.0)
+        let bw = if ns > 0 { (total_bytes.to_f64() * iters.to_f64()) / ns.to_f64() } else { 0.0 }
+        let ms_w = ms.to_u64()
+        let ms_f = ((ms - ms_w.to_f64()) * 100.0).to_u64()
+        let pad_ms = if ms_f < 10 { "0" } else { "" }
+        let bw_w = bw.to_u64()
+        let bw_f = ((bw - bw_w.to_f64()) * 10.0).to_u64()
+        let _ = out[0].black_box()
+        print_line("  $name (${ggml_type_name(ty)}, top-${top_k}, ${fmt_mb(total_bytes)}): ${ms_w}.${pad_ms}${ms_f} ms/layer (${bw_w}.${bw_f} GB/s)")?
+        return
+    }
+
+    let gu_hs: Vec<u64> = []
+    let dn_hs: Vec<u64> = []
+    for _k in 0..top_k {
+        gu_hs.push(metal_register_matrix(ty, gu_raw, d))
+        dn_hs.push(metal_register_matrix(ty, dn_raw, n_ff))
+    }
+    defer {
+        for k in 0..gu_hs.len() {
+            metal_release_buffer(gu_hs[k])
+        }
+        for k in 0..dn_hs.len() {
+            metal_release_buffer(dn_hs[k])
+        }
+    }
+
+    // Warmup
+    let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, weights, x, mut out, n_ff, d, 4.0, 25.0)
+    let t0 = std.perf.now_ns()
+    for _it in 0..iters {
+        let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, weights, x, mut out, n_ff, d, 4.0, 25.0)
+    }
+    let ns = std.perf.now_ns() - t0
+    let ms = ns.to_f64() / (iters.to_f64() * 1000000.0)
+    let bw = if ns > 0 { (total_bytes.to_f64() * iters.to_f64()) / ns.to_f64() } else { 0.0 }
+    let ms_w = ms.to_u64()
+    let ms_f = ((ms - ms_w.to_f64()) * 100.0).to_u64()
+    let pad_ms = if ms_f < 10 { "0" } else { "" }
+    let bw_w = bw.to_u64()
+    let bw_f = ((bw - bw_w.to_f64()) * 10.0).to_u64()
+    let _ = out[0].black_box()
+    print_line("  $name (${ggml_type_name(ty)}, top-${top_k}, ${fmt_mb(total_bytes)}, 1 cmdbuf): ${ms_w}.${pad_ms}${ms_f} ms/layer (${bw_w}.${bw_f} GB/s)")?
+}
+
+fn cmd_bench(backend: BackendKind) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 SIMD-group GPU)" } else { "cpu" }
+    print_line("Inkling 2 Mini Production-Shape GEMV Benchmark [backend=$bname]")?
+    let iters: u64 = if use_metal { 40 } else { 8 }
+    bench_one_shape("attn_q   ", GgmlType.Q4_K, 3072, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.NVFP4, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ4_XS, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ4_NL, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q4_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q5_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q5_0, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q3_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q2_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_down ", GgmlType.Q6_K, 2304, 1280, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q8_0, 2560, 2304, iters, use_metal)?
+    print_line("Inkling 2 Mini Full MoE Layer (8 active experts, d=2304, ff=1280):")?
+    let moe_iters: u64 = if use_metal { 20 } else { 2 }
+    bench_moe_layer("moe_layer", GgmlType.NVFP4, 8, 2304, 1280, moe_iters, use_metal)?
+    bench_moe_layer("moe_layer", GgmlType.IQ4_XS, 8, 2304, 1280, moe_iters, use_metal)?
+    bench_moe_layer("moe_layer", GgmlType.Q4_K, 8, 2304, 1280, moe_iters, use_metal)?
+}
+
+fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_selftest_")?
+    defer {
+        std.r#test.TempDir.close(move tmp) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: failed to remove temp dir")
+            },
+        }
+    }
+    let path = tmp.join("selftest.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q4_0)?
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 unified memory, single-copy, batched SIMD)" } else { "cpu" }
+    let eff_backend = if use_metal { BackendKind.Metal } else { BackendKind.Cpu }
+    print_line("Running Inkling 2 Mini (inkling2_loop) selftest [backend=$bname, experts=q4_0, kv=q8_0]...")?
+    let live_before = if use_metal { metal_live_count() } else { 0 }
+    let _ = run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
+    if use_metal {
+        let conc_ok = metal_concurrent_selfcheck()
+        let live_after = metal_live_count()
+        let bytes_after = metal_live_bytes()
+        print_line("Metal:  concurrent_4x=$conc_ok live_bufs=$live_after (delta=${live_after - live_before}) live_bytes=$bytes_after")?
+    }
+}
+

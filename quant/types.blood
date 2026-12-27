@@ -1,0 +1,346 @@
+namespace inkling
+
+/// GGML tensor quantization types supported natively on both CPU and Apple M3 Metal.
+/// Covers 100% of tensors in `unsloth/Inkling-2-Mini-UD-Q4_K_M.gguf`,
+/// `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf`, `ggml-org/Inkling-2-Mini-NVFP4.gguf`,
+/// and `ggml-org/Inkling-2-Mini-IQ4_NL.gguf`.
+@derive(Copy, std.Eq)
+pub enum GgmlType {
+    F32,
+    F16,
+    Q4_0,
+    Q5_0,
+    Q8_0,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    IQ4_NL,
+    IQ4_XS,
+    BF16,
+    NVFP4,
+    Unknown,
+}
+
+pub fn ggml_type_from_u32(v: u32) -> GgmlType {
+    match v {
+        0 => GgmlType.F32,
+        1 => GgmlType.F16,
+        2 => GgmlType.Q4_0,
+        6 => GgmlType.Q5_0,
+        8 => GgmlType.Q8_0,
+        10 => GgmlType.Q2_K,
+        11 => GgmlType.Q3_K,
+        12 => GgmlType.Q4_K,
+        13 => GgmlType.Q5_K,
+        14 => GgmlType.Q6_K,
+        20 => GgmlType.IQ4_NL,
+        23 => GgmlType.IQ4_XS,
+        30 => GgmlType.BF16,
+        40 => GgmlType.NVFP4,
+        _ => GgmlType.Unknown,
+    }
+}
+
+pub fn ggml_type_to_u32(t: GgmlType) -> u32 {
+    match t {
+        GgmlType.F32 => 0,
+        GgmlType.F16 => 1,
+        GgmlType.Q4_0 => 2,
+        GgmlType.Q5_0 => 6,
+        GgmlType.Q8_0 => 8,
+        GgmlType.Q2_K => 10,
+        GgmlType.Q3_K => 11,
+        GgmlType.Q4_K => 12,
+        GgmlType.Q5_K => 13,
+        GgmlType.Q6_K => 14,
+        GgmlType.IQ4_NL => 20,
+        GgmlType.IQ4_XS => 23,
+        GgmlType.BF16 => 30,
+        GgmlType.NVFP4 => 40,
+        GgmlType.Unknown => 255,
+    }
+}
+
+pub fn ggml_type_name(t: GgmlType) -> str {
+    match t {
+        GgmlType.F32 => "f32",
+        GgmlType.F16 => "f16",
+        GgmlType.Q4_0 => "q4_0",
+        GgmlType.Q5_0 => "q5_0",
+        GgmlType.Q8_0 => "q8_0",
+        GgmlType.Q2_K => "q2_k",
+        GgmlType.Q3_K => "q3_k",
+        GgmlType.Q4_K => "q4_k",
+        GgmlType.Q5_K => "q5_k",
+        GgmlType.Q6_K => "q6_k",
+        GgmlType.IQ4_NL => "iq4_nl",
+        GgmlType.IQ4_XS => "iq4_xs",
+        GgmlType.BF16 => "bf16",
+        GgmlType.NVFP4 => "nvfp4",
+        GgmlType.Unknown => "unknown",
+    }
+}
+
+pub fn ggml_block_size(t: GgmlType) -> u64 {
+    match t {
+        GgmlType.F32 => 1,
+        GgmlType.F16 => 1,
+        GgmlType.BF16 => 1,
+        GgmlType.Q4_0 => 32,
+        GgmlType.Q5_0 => 32,
+        GgmlType.Q8_0 => 32,
+        GgmlType.IQ4_NL => 32,
+        GgmlType.NVFP4 => 64,
+        GgmlType.Q2_K => 256,
+        GgmlType.Q3_K => 256,
+        GgmlType.Q4_K => 256,
+        GgmlType.Q5_K => 256,
+        GgmlType.Q6_K => 256,
+        GgmlType.IQ4_XS => 256,
+        GgmlType.Unknown => 1,
+    }
+}
+
+pub fn ggml_type_size_bytes(t: GgmlType) -> u64 {
+    match t {
+        GgmlType.F32 => 4,
+        GgmlType.F16 => 2,
+        GgmlType.BF16 => 2,
+        GgmlType.Q4_0 => 18,
+        GgmlType.Q5_0 => 22,
+        GgmlType.Q8_0 => 34,
+        GgmlType.IQ4_NL => 18,
+        GgmlType.NVFP4 => 36,
+        GgmlType.Q2_K => 84,
+        GgmlType.Q3_K => 110,
+        GgmlType.Q4_K => 144,
+        GgmlType.Q5_K => 176,
+        GgmlType.Q6_K => 210,
+        GgmlType.IQ4_XS => 136,
+        GgmlType.Unknown => 0,
+    }
+}
+
+pub fn ggml_row_bytes(t: GgmlType, n_cols: u64) -> u64 {
+    let bs = ggml_block_size(t)
+    let ts = ggml_type_size_bytes(t)
+    ((n_cols + bs - 1) / bs) * ts
+}
+
+// ============================================================================
+// Little-endian raw readers / writers & shared lookup tables
+// ============================================================================
+
+@inline
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+@inline
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+@inline
+pub fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4).to_u64() << 32)
+}
+
+@inline
+pub fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+@inline
+pub fn read_f16_le(b: [u8], off: u64) -> f32 {
+    std.f16.from_bits(read_u16_le(b, off)).to_f32()
+}
+
+@inline
+pub fn read_bf16_le(b: [u8], off: u64) -> f32 {
+    let bits: u32 = read_u16_le(b, off).to_u32() << 16
+    std.f32.from_bits(bits)
+}
+
+@inline
+pub fn read_i8(b: [u8], off: u64) -> i32 {
+    let v = b[off].to_i32()
+    if v >= 128 { v - 256 } else { v }
+}
+
+@inline
+pub fn write_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 0xFF).to_u8()
+    out[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+@inline
+pub fn write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFF).to_u8()
+    out[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    out[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    out[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+@inline
+pub fn write_f32_le(mut out: [u8], off: u64, v: f32) {
+    write_u32_le(mut out, off, std.f32.to_bits(v))
+}
+
+@inline
+pub fn write_f16_le(mut out: [u8], off: u64, v: f32) {
+    write_u16_le(mut out, off, std.f16.to_bits(v.to_f16()))
+}
+
+/// Non-linear 4-bit lookup table shared by `IQ4_NL` and `IQ4_XS` (exact llama.cpp `kvalues_iq4nl`).
+@inline
+pub fn iq4nl_val(idx: u8) -> f32 {
+    match idx & 0x0F {
+        0 => -127.0,
+        1 => -104.0,
+        2 => -83.0,
+        3 => -65.0,
+        4 => -49.0,
+        5 => -35.0,
+        6 => -22.0,
+        7 => -10.0,
+        8 => 1.0,
+        9 => 13.0,
+        10 => 25.0,
+        11 => 38.0,
+        12 => 53.0,
+        13 => 69.0,
+        14 => 89.0,
+        _ => 113.0,
+    }
+}
+
+/// Doubled E2M1 FP4 values shared by `MXFP4` and `NVFP4` (exact llama.cpp `kvalues_fp4`).
+@inline
+pub fn nvfp4_val(idx: u8) -> f32 {
+    match idx & 0x0F {
+        0 => 0.0,
+        1 => 1.0,
+        2 => 2.0,
+        3 => 3.0,
+        4 => 4.0,
+        5 => 6.0,
+        6 => 8.0,
+        7 => 12.0,
+        8 => 0.0,
+        9 => -1.0,
+        10 => -2.0,
+        11 => -3.0,
+        12 => -4.0,
+        13 => -6.0,
+        14 => -8.0,
+        _ => -12.0,
+    }
+}
+
+/// Exact llama.cpp `ggml_ue4m3_to_fp32(x)` scale decoder for `NVFP4` (returns `raw * 0.5`).
+@inline
+pub fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0
+    }
+    let exp = ((x >> 3) & 0x0F).to_i32()
+    let man = (x & 0x07).to_f32()
+    if exp == 0 {
+        // ldexp(man, -9) * 0.5 = man * 2^-10
+        man * 0.0009765625
+    } else {
+        // ldexp(1.0 + man/8.0, exp - 7) * 0.5 = (1.0 + man/8.0) * 2^(exp - 8)
+        let pow2 = std.f32.from_bits(((exp - 8 + 127).to_u32()) << 23)
+        (1.0 + man * 0.125) * pow2
+    }
+}
+
+// ============================================================================
+// Block quantization (used by KV cache and synthetic quantized test models)
+// ============================================================================
+
+/// Quantize `src` (length multiple of 32) into `Q8_0` blocks (34 bytes per 32 floats).
+pub fn quantize_q8_0(src: [f32], mut dst: [u8]) {
+    let n_blocks = src.len() / 32
+    for bi in 0..n_blocks {
+        let base = bi * 32
+        let amax: f32 = 0.0
+        for i in 0..32u64 {
+            let a = std.f32.abs(src[base + i])
+            if a > amax { amax = a }
+        }
+        let d = amax / 127.0
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 }
+        let out_off = bi * 34
+        write_f16_le(mut dst, out_off, d)
+        for i in 0..32u64 {
+            let q_f = src[base + i] * id
+            let q_r = if q_f >= 0.0 { q_f + 0.5 } else { q_f - 0.5 }
+            let q_i = std.f32.clamp(q_r, -127.0, 127.0).to_i32()
+            dst[out_off + 2 + i] = if q_i < 0 { (q_i + 256).to_u8() } else { q_i.to_u8() }
+        }
+    }
+}
+
+/// Dequantize `Q8_0` blocks into `dst` (length `n_blocks * 32`).
+pub fn dequantize_q8_0(src: [u8], mut dst: [f32]) {
+    let n_blocks = dst.len() / 32
+    for bi in 0..n_blocks {
+        let s_off = bi * 34
+        let d = read_f16_le(src, s_off)
+        let d_off = bi * 32
+        for i in 0..32u64 {
+            dst[d_off + i] = read_i8(src, s_off + 2 + i).to_f32() * d
+        }
+    }
+}
+
+/// Quantize `src` (length multiple of 32) into `Q4_0` blocks (18 bytes per 32 floats).
+pub fn quantize_q4_0(src: [f32], mut dst: [u8]) {
+    let n_blocks = src.len() / 32
+    for bi in 0..n_blocks {
+        let base = bi * 32
+        let amax: f32 = 0.0
+        let max_signed: f32 = 0.0
+        for i in 0..32u64 {
+            let v = src[base + i]
+            let a = std.f32.abs(v)
+            if a > amax {
+                amax = a
+                max_signed = v
+            }
+        }
+        let d = max_signed / -8.0
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 }
+        let out_off = bi * 18
+        write_f16_le(mut dst, out_off, d)
+        for i in 0..16u64 {
+            let x0 = src[base + i] * id
+            let x1 = src[base + i + 16] * id
+            let q0 = std.f32.clamp(x0 + 8.5, 0.0, 15.0).to_u8()
+            let q1 = std.f32.clamp(x1 + 8.5, 0.0, 15.0).to_u8()
+            dst[out_off + 2 + i] = q0 | (q1 << 4)
+        }
+    }
+}
+
+/// Dequantize `Q4_0` blocks into `dst` (length `n_blocks * 32`).
+pub fn dequantize_q4_0(src: [u8], mut dst: [f32]) {
+    let n_blocks = dst.len() / 32
+    for bi in 0..n_blocks {
+        let s_off = bi * 18
+        let d = read_f16_le(src, s_off)
+        let d_off = bi * 32
+        for i in 0..16u64 {
+            let byte = src[s_off + 2 + i]
+            dst[d_off + i] = ((byte & 0x0F).to_i32() - 8).to_f32() * d
+            dst[d_off + i + 16] = ((byte >> 4).to_i32() - 8).to_f32() * d
+        }
+    }
+}

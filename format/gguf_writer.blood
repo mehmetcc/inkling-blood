@@ -1,0 +1,327 @@
+namespace inkling
+
+// ============================================================================
+// Minimal GGUF v3 writer (used for synthetic test models and `inkling selftest`)
+// ============================================================================
+
+pub struct GgufWriterKv {
+    pub key: str
+    pub val: MetaVal
+}
+
+pub struct GgufWriterTensor {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ty: GgmlType
+    pub data: Vec<u8>
+}
+
+fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+fn push_gguf_kv(mut b: std.bytes.Bytes, kv: GgufWriterKv) {
+    push_gguf_str(mut b, kv.key)
+    match kv.val {
+        MetaVal.U64(v) => {
+            b.push_u32_le(GGUF_TYPE_UINT64)
+            b.push_u64_le(v)
+        },
+        MetaVal.I64(v) => {
+            b.push_u32_le(GGUF_TYPE_INT64)
+            b.push_u64_le(v.to_u64())
+        },
+        MetaVal.F32(v) => {
+            b.push_u32_le(GGUF_TYPE_FLOAT32)
+            b.push_u32_le(std.f32.to_bits(v))
+        },
+        MetaVal.F64(v) => {
+            b.push_u32_le(GGUF_TYPE_FLOAT64)
+            b.push_u64_le(std.f64.to_bits(v))
+        },
+        MetaVal.Bool(v) => {
+            b.push_u32_le(GGUF_TYPE_BOOL)
+            b.push_byte(if v { 1 } else { 0 })
+        },
+        MetaVal.Str(s) => {
+            b.push_u32_le(GGUF_TYPE_STRING)
+            push_gguf_str(mut b, s)
+        },
+        MetaVal.BoolArr(arr) => {
+            b.push_u32_le(GGUF_TYPE_ARRAY)
+            b.push_u32_le(GGUF_TYPE_BOOL)
+            b.push_u64_le(arr.len())
+            for i in 0..arr.len() {
+                b.push_byte(if arr[i] { 1 } else { 0 })
+            }
+        },
+        MetaVal.StrArr(arr) => {
+            b.push_u32_le(GGUF_TYPE_ARRAY)
+            b.push_u32_le(GGUF_TYPE_STRING)
+            b.push_u64_le(arr.len())
+            for i in 0..arr.len() {
+                push_gguf_str(mut b, arr[i])
+            }
+        },
+        MetaVal.Other => {
+            b.push_u32_le(GGUF_TYPE_UINT8)
+            b.push_byte(0)
+        },
+    }
+}
+
+/// Write a valid, 32-byte-aligned GGUF v3 file to `path`.
+pub fn gguf_write_file(path: str, kvs: Vec<GgufWriterKv>, tensors: Vec<GgufWriterTensor>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let align: u64 = 32
+    b.push_u32_le(GGUF_MAGIC)
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(kvs.len())
+
+    for i in 0..kvs.len() {
+        push_gguf_kv(mut b, kvs[i].clone())
+    }
+
+    let rel: u64 = 0
+    for i in 0..tensors.len() {
+        let t = tensors.get_view(i)
+        match t {
+            .Some(tv) => {
+                push_gguf_str(mut b, tv.name)
+                b.push_u32_le(tv.dims.len().to_u32())
+                for d in 0..tv.dims.len() {
+                    b.push_u64_le(tv.dims[d])
+                }
+                b.push_u32_le(ggml_type_to_u32(tv.ty))
+                b.push_u64_le(rel)
+                rel = align_up(rel + tv.data.len(), align)
+            },
+            .None => {},
+        }
+    }
+
+    let padded_hdr = align_up(b.len(), align)
+    while b.len() < padded_hdr {
+        b.push_byte(0)
+    }
+
+    for i in 0..tensors.len() {
+        let t = tensors.get_view(i)
+        match t {
+            .Some(tv) => {
+                b.push_bytes(tv.data)
+                let target = align_up(b.len() - padded_hdr, align) + padded_hdr
+                while b.len() < target {
+                    b.push_byte(0)
+                }
+            },
+            .None => {},
+        }
+    }
+
+    std.sys.Fs.write_atomic(path, b.view_of())?
+}
+
+// ============================================================================
+// Spec-compliant synthetic `inkling2_loop` GGUF v3 writer (for tests/selftest)
+// ============================================================================
+
+fn f32_bytes_seeded(n: u64, seed: f32, scale: f32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        let v = std.f32.sin((i.to_f32() * 0.413 + seed * 1.17)) * scale
+        let bits = std.f32.to_bits(v)
+        b.push((bits & 0xFF).to_u8())
+        b.push(((bits >> 8) & 0xFF).to_u8())
+        b.push(((bits >> 16) & 0xFF).to_u8())
+        b.push(((bits >> 24) & 0xFF).to_u8())
+    }
+    b
+}
+
+fn expert_bytes_seeded(n_rows: u64, n_cols: u64, n_exp: u64, seed: f32, scale: f32, ty: GgmlType) -> Vec<u8> {
+    let total_elems = n_rows * n_cols * n_exp
+    match ty {
+        GgmlType.Q8_0 => {
+            let src = zeros_f32(total_elems)
+            for i in 0..total_elems {
+                src[i] = std.f32.sin((i.to_f32() * 0.371 + seed)) * scale
+            }
+            let out: Vec<u8> = make_zero_bytes((total_elems / 32) * 34)
+            quantize_q8_0(src, mut out)
+            out
+        },
+        GgmlType.Q4_0 => {
+            let src = zeros_f32(total_elems)
+            for i in 0..total_elems {
+                src[i] = std.f32.sin((i.to_f32() * 0.371 + seed)) * scale
+            }
+            let out: Vec<u8> = make_zero_bytes((total_elems / 32) * 18)
+            quantize_q4_0(src, mut out)
+            out
+        },
+        GgmlType.NVFP4 => {
+            // 64 elems per block -> 36 bytes: d[4] UE4M3 scales + qs[32] packed 4-bit FP4 nibbles
+            let nb = total_elems / 64
+            let out: Vec<u8> = make_zero_bytes(nb * 36)
+            for b in 0..nb {
+                let bo = b * 36
+                // UE4M3 0x38 => exp=7, man=0 => 2^(-1) * 0.5? Wait: exp=7 => (1+0)*2^(7-8)=0.5
+                out[bo + 0] = 0x30
+                out[bo + 1] = 0x34
+                out[bo + 2] = 0x38
+                out[bo + 3] = 0x32
+                for j in 0..32u64 {
+                    let lo = ((b * 13 + j * 7 + seed.to_u64()) & 0x0F).to_u8()
+                    let hi = ((b * 17 + j * 11 + 3 + seed.to_u64()) & 0x0F).to_u8()
+                    out[bo + 4 + j] = lo | (hi << 4)
+                }
+            }
+            out
+        },
+        _ => f32_bytes_seeded(total_elems, seed, scale),
+    }
+}
+
+/// Write a tiny, spec-compliant `inkling2_loop` GGUF v3 file for testing & benchmarking.
+pub fn write_synthetic_inkling_gguf(path: str, expert_ty: GgmlType) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError } {
+    write_synthetic_with_eos(path, expert_ty, 59)?
+}
+
+fn write_synthetic_with_eos(path: str, expert_ty: GgmlType, eos: u64) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError } {
+    let d: u64 = 64
+    let n_phys: u64 = 6
+    let block_size: u64 = 2
+    let core_start: u64 = 2
+    let core_end: u64 = 4
+    let n_passes: u64 = 3
+    let gate_rank: u64 = 8
+    let n_head: u64 = 4
+    let n_head_kv: u64 = 2
+    let head_dim: u64 = 16
+    let n_rel: u64 = 4
+    let rel_extent: u64 = 16
+    let swa_size: u64 = 8
+    let n_conv: u64 = 4
+    let n_exp: u64 = 8
+    let top_k: u64 = 2
+    let n_ff: u64 = if expert_ty == GgmlType.NVFP4 { 64 } else { 32 }
+    let v_pad: u64 = 64
+    let v_unpad: u64 = 60
+    let swa_pat: Vec<bool> = [true, true, false, true, true, false]
+
+    let toks: Vec<str> = []
+    for i in 0..v_unpad {
+        toks.push("t$i")
+    }
+    toks[0] = "hello"
+    toks[1] = " "
+    toks[2] = "world"
+    toks[3] = "inkling"
+    toks[4] = "blood"
+    toks[5] = "!"
+
+    let kvs: Vec<GgufWriterKv> = [
+        GgufWriterKv { key: "general.architecture", val: MetaVal.Str("inkling2_loop") },
+        GgufWriterKv { key: "inkling2_loop.embedding_length", val: MetaVal.U64(d) },
+        GgufWriterKv { key: "inkling2_loop.block_count", val: MetaVal.U64(n_phys) },
+        GgufWriterKv { key: "inkling2_loop.attention.head_count", val: MetaVal.U64(n_head) },
+        GgufWriterKv { key: "inkling2_loop.attention.head_count_kv", val: MetaVal.U64(n_head_kv) },
+        GgufWriterKv { key: "inkling2_loop.attention.key_length", val: MetaVal.U64(head_dim) },
+        GgufWriterKv { key: "inkling2_loop.attention.value_length", val: MetaVal.U64(head_dim) },
+        GgufWriterKv { key: "inkling2_loop.attention.layer_norm_rms_epsilon", val: MetaVal.F32(0.000001) },
+        GgufWriterKv { key: "inkling2_loop.attention.qk_clip", val: MetaVal.F32(22.627417) },
+        GgufWriterKv { key: "inkling2_loop.attn_res.block_size", val: MetaVal.U64(block_size) },
+        GgufWriterKv { key: "inkling2_loop.shortconv.l_cache", val: MetaVal.U64(n_conv) },
+        GgufWriterKv { key: "inkling2_loop.attention.relative_length", val: MetaVal.U64(n_rel) },
+        GgufWriterKv { key: "inkling2_loop.attention.relative_extent", val: MetaVal.U64(rel_extent) },
+        GgufWriterKv { key: "inkling2_loop.attention.relative_clip", val: MetaVal.F32(8.0) },
+        GgufWriterKv { key: "inkling2_loop.attention.log_scale_floor", val: MetaVal.U64(8192) },
+        GgufWriterKv { key: "inkling2_loop.attention.log_scale_alpha", val: MetaVal.F32(0.1) },
+        GgufWriterKv { key: "inkling2_loop.vocab_size", val: MetaVal.U64(v_pad) },
+        GgufWriterKv { key: "inkling2_loop.vocab_size_unpadded", val: MetaVal.U64(v_unpad) },
+        GgufWriterKv { key: "inkling2_loop.expert_count", val: MetaVal.U64(n_exp) },
+        GgufWriterKv { key: "inkling2_loop.expert_used_count", val: MetaVal.U64(top_k) },
+        GgufWriterKv { key: "inkling2_loop.expert_feed_forward_length", val: MetaVal.U64(n_ff) },
+        GgufWriterKv { key: "inkling2_loop.activation.situ_beta", val: MetaVal.F32(4.0) },
+        GgufWriterKv { key: "inkling2_loop.activation.situ_linear_beta", val: MetaVal.F32(25.0) },
+        GgufWriterKv { key: "inkling2_loop.expert_weights_scale", val: MetaVal.F32(8.0) },
+        GgufWriterKv { key: "inkling2_loop.final_logit_softcapping", val: MetaVal.F32(30.0) },
+        GgufWriterKv { key: "inkling2_loop.attention.sliding_window", val: MetaVal.U64(swa_size) },
+        GgufWriterKv { key: "inkling2_loop.attention.sliding_window_pattern", val: MetaVal.BoolArr(move swa_pat) },
+        GgufWriterKv { key: "inkling2_loop.loop.start", val: MetaVal.U64(core_start) },
+        GgufWriterKv { key: "inkling2_loop.loop.end", val: MetaVal.U64(core_end) },
+        GgufWriterKv { key: "inkling2_loop.loop.count", val: MetaVal.U64(n_passes) },
+        GgufWriterKv { key: "inkling2_loop.loop.gate_rank", val: MetaVal.U64(gate_rank) },
+        GgufWriterKv { key: "inkling2_loop.loop.varying", val: MetaVal.Bool(false) },
+        GgufWriterKv { key: "tokenizer.ggml.tokens", val: MetaVal.StrArr(move toks) },
+        GgufWriterKv { key: "tokenizer.ggml.eos_token_id", val: MetaVal.U64(eos) },
+    ]
+
+    let ts: Vec<GgufWriterTensor> = []
+    let n_q = n_head * head_dim
+    let n_kv = n_head_kv * head_dim
+    ts.push(GgufWriterTensor { name: "token_embd.weight", dims: [d, v_pad], ty: GgmlType.F32, data: f32_bytes_seeded(d * v_pad, 1.0, 0.25) })
+    ts.push(GgufWriterTensor { name: "token_embd_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, 2.0, 0.8) })
+    ts.push(GgufWriterTensor { name: "output.weight", dims: [d, v_pad], ty: GgmlType.F32, data: f32_bytes_seeded(d * v_pad, 3.0, 0.2) })
+    ts.push(GgufWriterTensor { name: "output_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, 4.0, 0.8) })
+    ts.push(GgufWriterTensor { name: "output_res_query.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, 5.0, 0.2) })
+
+    let swa_lookup: Vec<bool> = [true, true, false, true, true, false]
+    for i in 0..n_phys {
+        let s = (i + 1).to_f32() * 7.0
+        let is_swa = swa_lookup[i]
+        let ext = if is_swa { swa_size } else { rel_extent }
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_q.weight", dims: [d, n_q], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_q, s + 0.1, 0.15) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_k.weight", dims: [d, n_kv], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_kv, s + 0.2, 0.15) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_v.weight", dims: [d, n_kv], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_kv, s + 0.3, 0.15) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_output.weight", dims: [n_q, d], ty: GgmlType.F32, data: f32_bytes_seeded(n_q * d, s + 0.4, 0.15) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_gate.weight", dims: [d, n_q], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_q, s + 0.5, 0.15) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_q_clip.weight", dims: [head_dim, n_head], ty: GgmlType.F32, data: f32_bytes_seeded(n_q, s + 0.6, 0.9) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_sink_proj.weight", dims: [d, n_head], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_head, s + 0.7, 0.1) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_rel.weight", dims: [d, n_rel * n_head], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_rel * n_head, s + 0.8, 0.1) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_rel_bias.weight", dims: [n_rel, ext], ty: GgmlType.F32, data: f32_bytes_seeded(n_rel * ext, s + 0.9, 0.1) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_rel_clip.weight", dims: [n_rel, n_head], ty: GgmlType.F32, data: f32_bytes_seeded(n_rel * n_head, s + 1.0, 0.9) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_k_conv.weight", dims: [n_conv, n_kv], ty: GgmlType.F32, data: f32_bytes_seeded(n_conv * n_kv, s + 1.1, 0.2) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_v_conv.weight", dims: [n_conv, n_kv], ty: GgmlType.F32, data: f32_bytes_seeded(n_conv * n_kv, s + 1.2, 0.2) })
+        ts.push(GgufWriterTensor { name: "blk.$i.attn_post_conv.weight", dims: [n_conv, d], ty: GgmlType.F32, data: f32_bytes_seeded(n_conv * d, s + 1.3, 0.2) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_post_conv.weight", dims: [n_conv, d], ty: GgmlType.F32, data: f32_bytes_seeded(n_conv * d, s + 1.4, 0.2) })
+
+        if is_swa {
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.5, 0.8) })
+        } else {
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_q_inp_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.51, 0.8) })
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_k_inp_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.52, 0.8) })
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_v_inp_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.53, 0.8) })
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_k_conv_proj.weight", dims: [d, n_conv * n_head_kv], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_conv * n_head_kv, s + 1.54, 0.1) })
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_v_conv_proj.weight", dims: [d, n_conv * n_head_kv], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_conv * n_head_kv, s + 1.55, 0.1) })
+        }
+        if i > 0 {
+            let arq_n = if is_swa { d } else { d * 3 }
+            let arq_q: u64 = if is_swa { 1 } else { 3 }
+            ts.push(GgufWriterTensor { name: "blk.$i.attn_res_query.weight", dims: [d, arq_q], ty: GgmlType.F32, data: f32_bytes_seeded(arq_n, s + 1.6, 0.2) })
+        }
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_res_query.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.7, 0.2) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_norm.weight", dims: [d], ty: GgmlType.F32, data: f32_bytes_seeded(d, s + 1.8, 0.8) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_gate_inp.weight", dims: [d, n_exp], ty: GgmlType.F32, data: f32_bytes_seeded(d * n_exp, s + 1.9, 0.3) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_exp_probs_b.bias", dims: [n_exp], ty: GgmlType.F32, data: f32_bytes_seeded(n_exp, s + 2.0, 0.05) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_gate_up_exps.weight", dims: [d, 2 * n_ff, n_exp], ty: expert_ty, data: expert_bytes_seeded(2 * n_ff, d, n_exp, s + 2.1, 0.12, expert_ty) })
+        ts.push(GgufWriterTensor { name: "blk.$i.ffn_down_exps.weight", dims: [n_ff, d, n_exp], ty: expert_ty, data: expert_bytes_seeded(d, n_ff, n_exp, s + 2.2, 0.12, expert_ty) })
+
+        if i >= core_start && i < core_end {
+            ts.push(GgufWriterTensor { name: "blk.$i.loop_msg_query.weight", dims: [d, 4], ty: GgmlType.F32, data: f32_bytes_seeded(d * 4, s + 3.0, 0.2) })
+            let cn_list: Vec<str> = ["q", "k", "v", "ffn"]
+            for c in 0..4u64 {
+                let cn = cn_list[c]
+                let cs = s + 3.1 + c.to_f32() * 0.3
+                ts.push(GgufWriterTensor { name: "blk.$i.loop_${cn}_ctrl_down.weight", dims: [2 * d, gate_rank], ty: GgmlType.F32, data: f32_bytes_seeded(2 * d * gate_rank, cs, 0.1) })
+                ts.push(GgufWriterTensor { name: "blk.$i.loop_${cn}_ctrl_gain.weight", dims: [gate_rank, d], ty: GgmlType.F32, data: f32_bytes_seeded(gate_rank * d, cs + 0.1, 0.1) })
+                ts.push(GgufWriterTensor { name: "blk.$i.loop_${cn}_ctrl_forget.weight", dims: [gate_rank, d], ty: GgmlType.F32, data: f32_bytes_seeded(gate_rank * d, cs + 0.2, 0.1) })
+            }
+        }
+    }
+
+    gguf_write_file(path, kvs, ts)?
+}

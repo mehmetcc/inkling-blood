@@ -287,6 +287,76 @@ test "quant q4_k and q3_k load_row_typed non-zero" {
     assert approx_eq(r3k[0], 1.5, 0.01)
 }
 
+test "quant q5_0 iq4_nl nvfp4 q2_k iq4_xs dot and row decode match" {
+    // 1) Q5_0: 22 bytes / 32 elems (d[f16], qh[4], qs[16])
+    let b50 = make_zero_bytes(22)
+    write_f16_le(mut b50, 0, 0.5)
+    b50[2] = 0x01 // bit 0 -> xh_0 = 16
+    b50[4] = 0x01 // bit 16 -> xh_1 = 16
+    b50[6] = 0x23 // lo=3 -> (3|16)-16=3 -> 1.5; hi=2 -> (2|16)-16=2 -> 1.0
+    let r50 = zeros_f32(32)
+    load_row_typed(GgmlType.Q5_0, b50, 0, 32, mut r50)
+    assert approx_eq(r50[0], 1.5, 0.001)
+    assert approx_eq(r50[16], 1.0, 0.001)
+    let x32 = zeros_f32(32)
+    x32[0] = 2.0
+    x32[16] = 3.0
+    assert approx_eq(dot_row_typed(GgmlType.Q5_0, b50, 0, x32), 6.0, 0.001)
+
+    // 2) IQ4_NL: 18 bytes / 32 elems (d[f16], qs[16])
+    let bi4 = make_zero_bytes(18)
+    write_f16_le(mut bi4, 0, 0.25)
+    bi4[2] = 0xF0 // lo=0 -> -127 * 0.25 = -31.75; hi=15 -> 113 * 0.25 = 28.25
+    let ri4 = zeros_f32(32)
+    load_row_typed(GgmlType.IQ4_NL, bi4, 0, 32, mut ri4)
+    assert approx_eq(ri4[0], -31.75, 0.001)
+    assert approx_eq(ri4[16], 28.25, 0.001)
+    x32[0] = 2.0
+    x32[16] = 4.0
+    assert approx_eq(dot_row_typed(GgmlType.IQ4_NL, bi4, 0, x32), 49.5, 0.01)
+
+    // 3) NVFP4: 36 bytes / 64 elems (d[4] UE4M3, qs[32])
+    let bnv = make_zero_bytes(36)
+    bnv[0] = 0x40 // UE4M3 exp=8, man=0 -> 1.0
+    bnv[4] = 0xD5 // lo=5 -> 6.0; hi=13 -> -6.0
+    let rnv = zeros_f32(64)
+    load_row_typed(GgmlType.NVFP4, bnv, 0, 64, mut rnv)
+    assert approx_eq(rnv[0], 6.0, 0.001)
+    assert approx_eq(rnv[8], -6.0, 0.001)
+    let x64 = zeros_f32(64)
+    x64[0] = 2.0
+    x64[8] = 1.5
+    assert approx_eq(dot_row_typed(GgmlType.NVFP4, bnv, 0, x64), 3.0, 0.001)
+
+    // 4) Q2_K: 84 bytes / 256 elems (scales[16], qs[64], d[f16], dmin[f16])
+    let b2k = make_zero_bytes(84)
+    b2k[0] = 0x13 // scale=3, min=1
+    b2k[16] = 0x02 // elem 0 q=2
+    write_f16_le(mut b2k, 80, 0.5) // d=0.5 -> dl=1.5
+    write_f16_le(mut b2k, 82, 0.25) // dmin=0.25 -> ml=0.25 -> w0 = 1.5*2 - 0.25 = 2.75
+    let r2k = zeros_f32(256)
+    load_row_typed(GgmlType.Q2_K, b2k, 0, 256, mut r2k)
+    assert approx_eq(r2k[0], 2.75, 0.01)
+    let x256 = zeros_f32(256)
+    x256[0] = 4.0
+    assert approx_eq(dot_row_typed(GgmlType.Q2_K, b2k, 0, x256), 11.0, 0.01)
+
+    // 5) IQ4_XS: 136 bytes / 256 elems (d[f16], scales_h[u16], scales_l[4], qs[128])
+    let bxs = make_zero_bytes(136)
+    write_f16_le(mut bxs, 0, 0.5)
+    // ib=0: lo=2 (scales_l[0] & 0xF), hi=2 (scales_h bits 0..1) -> ls = 2 | 32 = 34 -> (34-32)=2 -> dl = 1.0
+    write_u16_le(mut bxs, 2, 2)
+    bxs[4] = 2
+    bxs[8] = 0x8F // lo=15 -> 113.0, hi=8 -> 1.0
+    let rxs = zeros_f32(256)
+    load_row_typed(GgmlType.IQ4_XS, bxs, 0, 256, mut rxs)
+    assert approx_eq(rxs[0], 113.0, 0.01)
+    assert approx_eq(rxs[16], 1.0, 0.01)
+    x256[0] = 0.5
+    x256[16] = 3.0
+    assert approx_eq(dot_row_typed(GgmlType.IQ4_XS, bxs, 0, x256), 59.5, 0.01)
+}
+
 test "gguf streaming write and open roundtrip" {
     provide { std.sys.Host } {
         let ok = try {
