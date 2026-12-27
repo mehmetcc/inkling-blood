@@ -37,9 +37,10 @@ fn print_budget_report_val(label: str, cfg: InklingConfig, b: MemoryBudget, ram_
 }
 
 fn print_budget_report(cfg: InklingConfig, ram_gb: u64, ctx_len: u64, kv_mode: KvQuantMode, metal: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let scale: u64 = if metal { 112 } else { 56 }
-    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, scale, scale)
-    print_budget_report_val("4-bit preset estimate", cfg, b, ram_gb, ctx_len, kv_mode)?
+    // Single-copy Apple Silicon unified memory: 1x weight residency on both CPU and Metal
+    let b = compute_memory_budget(cfg, ram_gb, ctx_len, kv_mode, 56, 56)
+    let label = if metal { "4-bit preset estimate, unified Metal 1x" } else { "4-bit preset estimate, CPU" }
+    print_budget_report_val(label, cfg, b, ram_gb, ctx_len, kv_mode)?
 }
 
 fn cmd_inspect(path: str) needs { std.sys.Fs, std.sys.Stdio, MetalHost } fails { std.sys.IoError, GgufError } {
@@ -147,6 +148,75 @@ fn run_inference(
     completion
 }
 
+fn bench_one_shape(name: str, ty: GgmlType, n_rows: u64, n_cols: u64, iters: u64, use_metal: bool) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let rb = ggml_row_bytes(ty, n_cols)
+    let total_bytes = n_rows * rb
+    let raw = make_zero_bytes(total_bytes)
+    // Seed non-zero weights so shaders do real arithmetic
+    let stride: u64 = if total_bytes > 4096 { total_bytes / 4096 } else { 1 }
+    let idx: u64 = 0
+    while idx < total_bytes {
+        raw[idx] = ((idx * 17 + 3) & 0xFF).to_u8()
+        idx += stride
+    }
+    let x = zeros_f32(n_cols)
+    for i in 0..n_cols {
+        x[i] = std.f32.sin(i.to_f32() * 0.13) * 0.25
+    }
+    let out = zeros_f32(n_rows)
+
+    let h: u64 = if use_metal { metal_register_matrix(ty, raw, n_cols) } else { 0 }
+    defer {
+        metal_release_buffer(h)
+    }
+
+    // Warmup
+    if use_metal && h != 0 {
+        let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+    } else {
+        matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+    }
+
+    let t0 = std.perf.now_ns()
+    for _it in 0..iters {
+        if use_metal && h != 0 {
+            let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+        } else {
+            matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let ms_per = elapsed_ns.to_f64() / (iters.to_f64() * 1000000.0)
+    let gb_s = if elapsed_ns > 0 {
+        (total_bytes.to_f64() * iters.to_f64()) / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let ms_w = ms_per.to_u64()
+    let ms_f = ((ms_per - ms_w.to_f64()) * 100.0).to_u64()
+    let pad_ms = if ms_f < 10 { "0" } else { "" }
+    let bw_w = gb_s.to_u64()
+    let bw_f = ((gb_s - bw_w.to_f64()) * 10.0).to_u64()
+    let _ = out[0].black_box()
+    print_line("  $name (${ggml_type_name(ty)}, ${n_rows}x${n_cols}, ${fmt_mb(total_bytes)}): ${ms_w}.${pad_ms}${ms_f} ms/op (${bw_w}.${bw_f} GB/s)")?
+}
+
+fn cmd_bench(backend: BackendKind) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 SIMD-group GPU)" } else { "cpu" }
+    print_line("Inkling 2 Mini Production-Shape GEMV Benchmark [backend=$bname]")?
+    let iters: u64 = if use_metal { 40 } else { 8 }
+    bench_one_shape("attn_q   ", GgmlType.Q4_K, 3072, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q4_K, 2304, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q3_K, 2304, 2304, iters, use_metal)?
+    bench_one_shape("moe_down ", GgmlType.Q6_K, 2304, 1280, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q4_0, 2304, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q8_0, 2304, 2304, iters, use_metal)?
+}
+
 fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
     let tmp = std.r#test.TempDir.with_prefix("inkling_selftest_")?
     defer {
@@ -162,10 +232,17 @@ fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.S
         BackendKind.Metal => metal_available(),
         BackendKind.Cpu => false,
     }
-    let bname = if use_metal { "metal (M3 unified memory)" } else { "cpu" }
+    let bname = if use_metal { "metal (M3 unified memory, single-copy, batched SIMD)" } else { "cpu" }
     let eff_backend = if use_metal { BackendKind.Metal } else { BackendKind.Cpu }
     print_line("Running Inkling 2 Mini (inkling2_loop) selftest [backend=$bname, experts=q4_0, kv=q8_0]...")?
+    let live_before = if use_metal { metal_live_count() } else { 0 }
     let _ = run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
+    if use_metal {
+        let conc_ok = metal_concurrent_selfcheck()
+        let live_after = metal_live_count()
+        let bytes_after = metal_live_bytes()
+        print_line("Metal:  concurrent_4x=$conc_ok live_bufs=$live_after (delta=${live_after - live_before}) live_bytes=$bytes_after")?
+    }
 }
 
 fn default_model_file(quant: str) -> str {
@@ -244,6 +321,7 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  inkling budget [model.gguf] [--backend cpu|metal] [--ram-gb 16] [--ctx 32768] [--kv q4|q8|f16|f32]")?
     print_line("  inkling run [model.gguf] [--quant q4|q3] [--no-download] [--prompt TEXT] [--max-tokens N] [--expert-cache-mb M] [--ctx N] [--kv q4|q8|f16|f32] [--backend auto|cpu|metal] [--temp F] [--seed N]")?
     print_line("  inkling selftest [--backend auto|cpu|metal]")?
+    print_line("  inkling bench [--backend auto|cpu|metal]")?
 }
 
 pub fn main() -> u8 {
@@ -389,6 +467,19 @@ pub fn main() -> u8 {
                     }
                     let scfg = SamplerConfig { temperature: temp, top_k: 40, top_p: 0.9, seed: seed }
                     let _ = run_inference(eff_path, prompt, max_tokens, ctx_len, cache_mb, kv_mode, backend, scfg)?
+                    0
+                } else if cmd == "bench" {
+                    let backend = BackendKind.Cpu
+                    let i: u64 = 1
+                    while i < args.len() {
+                        if args[i] == "--backend" && i + 1 < args.len() {
+                            backend = parse_backend_str(args[i + 1])
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    cmd_bench(backend)?
                     0
                 } else if cmd == "selftest" {
                     let backend = BackendKind.Cpu

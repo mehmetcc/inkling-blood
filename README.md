@@ -171,7 +171,7 @@ The model path is optional on `inkling run`. If the file is not present locally,
 ## Current limitations & roadmap
 
 - **Text-only**: Vision encoder (`inkling2_vision`) and multi-token prediction (`mtp_config`) heads are not yet implemented.
-- **Metal buffer reuse**: `inkling_metal_gemv` currently creates `MTLBuffer`s per call. On tiny 64-dim self-test matrices that launch/alloc overhead dominates (`53 tok/s` Metal vs. `2400 tok/s` CPU in `selftest`); caching persistent weight buffers across tokens is the main speedup for real 2304-dim weights.
-- **Quantization coverage**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q3_K` are implemented on CPU (`F32`, `F16`, `Q8_0`, `Q4_0` on Metal). `IQ*` importance-matrix quants (`UD-IQ3_XXS`, `UD-IQ4_XS`, etc.) are not yet implemented.
-- **Tokenizer**: Uses greedy longest-match over `tokenizer.ggml.tokens` rather than full rank-ordered BPE pair merging.
-- **Single-token decode**: `prefill` processes prompt tokens sequentially through `forward_token` without batched GEMM.
+- **Single-Copy Metal Unified Memory**: Weights registered on Apple Silicon `MTLResourceStorageModeShared` drop their redundant host `Vec<u8>`, keeping RAM at `1×` (not `2×`). All 9 GGML quant types (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) run on GPU via 32-lane SIMD-group (`simd_sum`) shaders with batched multi-matrix `MTLCommandBuffer` dispatch.
+- **Quantization coverage**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q3_K`, `Q4_K`, `Q5_K`, and `Q6_K` are implemented on both CPU and Metal GPU. `IQ*` importance-matrix quants (`UD-IQ3_XXS`, `UD-IQ4_XS`, etc.) are not yet implemented.
+- **Tokenizer**: Full byte-level ranked BPE with GPT-2 and Inkling/o200k Unicode pre-tokenization (`csrc/pretokenizer.m`), whole-piece lookup, and split multi-byte UTF-8 decoding.
+- **Single-token decode**: `prefill` processes prompt tokens sequentially through `forward_token_opt` (skipping `lm_head` on intermediate prompt tokens) without batched GEMM.

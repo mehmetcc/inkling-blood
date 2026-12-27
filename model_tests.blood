@@ -120,9 +120,10 @@ fn run_unsupported_type_and_symlink_tests() -> bool needs { std.sys.Env, std.sys
         return false
     }
 
+    // Single-copy unified memory: Metal releases redundant host bytes once resident in MTLBuffer (1x, not 2x)
     let metal = compute_backend_budget_from_gguf(idx, cfg, 16, 4096, KvQuantMode.Q4_0, true)
-    if metal.streamed_expert_total_bytes != 2 * b_actual.streamed_expert_total_bytes
-        || metal.pinned_weight_bytes <= b_actual.pinned_weight_bytes { return false }
+    if metal.streamed_expert_total_bytes != b_actual.streamed_expert_total_bytes
+        || metal.pinned_weight_bytes != b_actual.pinned_weight_bytes { return false }
     let fd = std.sys.Fs.open(real_path, std.sys.OpenHow.Read)?
     defer { std.sys.Fs.close_quiet(move fd) }
     let rejects_axes = try {

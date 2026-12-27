@@ -7,11 +7,12 @@ pub enum BackendKind {
     Metal,
 }
 
-/// Raw quantized matrix kept pinned in RAM (with optional persistent Metal buffer handle).
+/// Raw quantized matrix kept pinned in RAM (or single-copy in unified-memory Metal buffer).
 pub struct QuantMatrix {
     pub ty: GgmlType
     pub n_rows: u64
     pub n_cols: u64
+    pub byte_len: u64
     pub data: Vec<u8>
     pub mtl_handle: u64
 }
@@ -138,6 +139,7 @@ pub struct ScratchBuffers {
     pub prelude_blocks: Vec<f32>
     pub prev_bank: Vec<f32>
     pub prev_out: Vec<f32>
+    pub batch_out: Vec<f32>
 }
 
 fn make_false_bools(n: u64) -> Vec<bool> {
@@ -221,6 +223,7 @@ pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
         prelude_blocks: zeros_f32(max_blocks * d),
         prev_bank: zeros_f32(max_blocks * d),
         prev_out: zeros_f32(d),
+        batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head),
     }
 }
 
@@ -269,9 +272,14 @@ fn load_qmat(fd: std.os.Fd, idx: GgufIndex, name: str, exp_rows: u64, exp_cols: 
         fail GgufError { msg: "tensor '$name' byte size mismatch: expected $exp_bytes, got ${ti.byte_len}" }
     }
     let data = gguf_read_tensor(fd, ti)?
+    let blen = data.len()
     let h = if use_metal { metal_register_matrix(ti.ty, data, exp_cols) } else { 0 }
-    if h != 0 { handles.push(h) }
-    QuantMatrix { ty: ti.ty, n_rows: exp_rows, n_cols: exp_cols, data: move data, mtl_handle: h }
+    if h != 0 {
+        handles.push(h)
+        // Single-copy unified memory: free redundant host buffer once resident on GPU
+        data = []
+    }
+    QuantMatrix { ty: ti.ty, n_rows: exp_rows, n_cols: exp_cols, byte_len: blen, data: move data, mtl_handle: h }
 }
 
 fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, axes: [u64]) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, GgufError } {
@@ -318,11 +326,11 @@ fn load_f32_vec(fd: std.os.Fd, idx: GgufIndex, name: str, axes: [u64]) -> Vec<f3
 }
 
 fn matrix_resident_bytes(m: QuantMatrix) -> u64 {
-    if m.mtl_handle != 0 { 2 * m.data.len() } else { m.data.len() }
+    m.byte_len
 }
 
 fn empty_qmat() -> QuantMatrix {
-    QuantMatrix { ty: GgmlType.F32, n_rows: 0, n_cols: 0, data: [], mtl_handle: 0 }
+    QuantMatrix { ty: GgmlType.F32, n_rows: 0, n_cols: 0, byte_len: 0, data: [], mtl_handle: 0 }
 }
 
 fn empty_loop_weights() -> LoopLayerWeights {
@@ -703,12 +711,83 @@ fn run_layer(
         copy_f32(sc.ctrl_tmp, mut sc.v_inp)
     }
 
-    // Projections: Q, K, V, R, sinks (using persistent Metal buffers when enabled)
-    dispatch_matvec_h(backend, l.wq.ty, l.wq.mtl_handle, l.wq.data, 0, n_q, d, sc.q_inp, mut sc.q_vec)
-    dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
-    dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
-    dispatch_matvec_h(backend, l.attn_rel.ty, l.attn_rel.mtl_handle, l.attn_rel.data, 0, n_rel * n_head, d, sc.q_inp, mut sc.r_vec)
-    dispatch_matvec_h(backend, l.attn_sink_proj.ty, l.attn_sink_proj.mtl_handle, l.attn_sink_proj.data, 0, n_head, d, sc.q_inp, mut sc.sinks)
+    // Projections: Q, K, V, R, sinks, and output gate.
+    // On Metal, batch all projections sharing `sc.q_inp` into ONE MTLCommandBuffer!
+    let n_r = n_rel * n_head
+    let qkv_shared = is_swa && !has_messages
+    let gate_computed = false
+    if backend == BackendKind.Metal
+        && l.wq.mtl_handle != 0
+        && l.attn_rel.mtl_handle != 0
+        && l.attn_sink_proj.mtl_handle != 0
+        && l.wqkv_gate.mtl_handle != 0 {
+        let can_batch6 = qkv_shared && l.wk.mtl_handle != 0 && l.wv.mtl_handle != 0
+        if can_batch6 {
+            let o1 = n_q
+            let o2 = o1 + n_kv
+            let o3 = o2 + n_kv
+            let o4 = o3 + n_r
+            let o5 = o4 + n_head
+            let tot = o5 + n_q
+            let tys: [u32; 6] = [
+                ggml_type_to_u32(l.wq.ty),
+                ggml_type_to_u32(l.wk.ty),
+                ggml_type_to_u32(l.wv.ty),
+                ggml_type_to_u32(l.attn_rel.ty),
+                ggml_type_to_u32(l.attn_sink_proj.ty),
+                ggml_type_to_u32(l.wqkv_gate.ty),
+            ]
+            let hs: [u64; 6] = [
+                l.wq.mtl_handle,
+                l.wk.mtl_handle,
+                l.wv.mtl_handle,
+                l.attn_rel.mtl_handle,
+                l.attn_sink_proj.mtl_handle,
+                l.wqkv_gate.mtl_handle,
+            ]
+            let rws: [u32; 6] = [n_q.to_u32(), n_kv.to_u32(), n_kv.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
+            let ofs: [u32; 6] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32(), o4.to_u32(), o5.to_u32()]
+            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
+                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
+                copy_f32(sc.batch_out[o1..o2], mut sc.k_raw)
+                copy_f32(sc.batch_out[o2..o3], mut sc.v_raw)
+                copy_f32(sc.batch_out[o3..o4], mut sc.r_vec)
+                copy_f32(sc.batch_out[o4..o5], mut sc.sinks)
+                copy_f32(sc.batch_out[o5..tot], mut sc.gate_vec)
+                gate_computed = true
+            }
+        } else {
+            let o1 = n_q
+            let o2 = o1 + n_r
+            let o3 = o2 + n_head
+            let tot = o3 + n_q
+            let tys: [u32; 4] = [
+                ggml_type_to_u32(l.wq.ty),
+                ggml_type_to_u32(l.attn_rel.ty),
+                ggml_type_to_u32(l.attn_sink_proj.ty),
+                ggml_type_to_u32(l.wqkv_gate.ty),
+            ]
+            let hs: [u64; 4] = [l.wq.mtl_handle, l.attn_rel.mtl_handle, l.attn_sink_proj.mtl_handle, l.wqkv_gate.mtl_handle]
+            let rws: [u32; 4] = [n_q.to_u32(), n_r.to_u32(), n_head.to_u32(), n_q.to_u32()]
+            let ofs: [u32; 4] = [0, o1.to_u32(), o2.to_u32(), o3.to_u32()]
+            if metal_matvec_batch(tys, hs, rws, ofs, sc.q_inp, mut sc.batch_out, d, tot) {
+                copy_f32(sc.batch_out[0..o1], mut sc.q_vec)
+                copy_f32(sc.batch_out[o1..o2], mut sc.r_vec)
+                copy_f32(sc.batch_out[o2..o3], mut sc.sinks)
+                copy_f32(sc.batch_out[o3..tot], mut sc.gate_vec)
+                dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
+                dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
+                gate_computed = true
+            }
+        }
+    }
+    if !gate_computed {
+        dispatch_matvec_h(backend, l.wq.ty, l.wq.mtl_handle, l.wq.data, 0, n_q, d, sc.q_inp, mut sc.q_vec)
+        dispatch_matvec_h(backend, l.wk.ty, l.wk.mtl_handle, l.wk.data, 0, n_kv, d, sc.k_inp, mut sc.k_raw)
+        dispatch_matvec_h(backend, l.wv.ty, l.wv.mtl_handle, l.wv.data, 0, n_kv, d, sc.v_inp, mut sc.v_raw)
+        dispatch_matvec_h(backend, l.attn_rel.ty, l.attn_rel.mtl_handle, l.attn_rel.data, 0, n_r, d, sc.q_inp, mut sc.r_vec)
+        dispatch_matvec_h(backend, l.attn_sink_proj.ty, l.attn_sink_proj.mtl_handle, l.attn_sink_proj.data, 0, n_head, d, sc.q_inp, mut sc.sinks)
+    }
 
     // Short causal conv on K and V (with dynamic per-head taps on full-attention layers)
     let k_hist_off = kv.conv_offset(il, 0)
@@ -779,7 +858,9 @@ fn run_layer(
     }
 
     // Sigmoid output gate + wo projection + post-attn short-conv
-    dispatch_matvec_h(backend, l.wqkv_gate.ty, l.wqkv_gate.mtl_handle, l.wqkv_gate.data, 0, n_q, d, sc.q_inp, mut sc.gate_vec)
+    if !gate_computed {
+        dispatch_matvec_h(backend, l.wqkv_gate.ty, l.wqkv_gate.mtl_handle, l.wqkv_gate.data, 0, n_q, d, sc.q_inp, mut sc.gate_vec)
+    }
     for i in 0..n_q {
         sc.attn_out[i] = sc.attn_out[i] * sigmoid_f32(sc.gate_vec[i])
     }

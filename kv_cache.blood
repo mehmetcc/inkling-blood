@@ -23,14 +23,10 @@ fn pack_kv_vec(src: [f32], mode: KvQuantMode, mut dst: [u8]) {
             }
             let rem = n - n_blocks * 32
             if rem > 0 {
-                // Zero-pad tail block
-                let tmp: Vec<f32> = []
-                for i in 0..32u64 {
-                    if i < rem {
-                        tmp.push(src[n_blocks * 32 + i])
-                    } else {
-                        tmp.push(0.0)
-                    }
+                // Zero-pad tail block on stack (zero heap allocation)
+                let tmp: [f32; 32] = [0.0; 32]
+                for i in 0..rem {
+                    tmp[i] = src[n_blocks * 32 + i]
                 }
                 quantize_q8_0(tmp, mut dst[(n_blocks * 34)..((n_blocks + 1) * 34)])
             }
@@ -42,13 +38,9 @@ fn pack_kv_vec(src: [f32], mode: KvQuantMode, mut dst: [u8]) {
             }
             let rem = n - n_blocks * 32
             if rem > 0 {
-                let tmp: Vec<f32> = []
-                for i in 0..32u64 {
-                    if i < rem {
-                        tmp.push(src[n_blocks * 32 + i])
-                    } else {
-                        tmp.push(0.0)
-                    }
+                let tmp: [f32; 32] = [0.0; 32]
+                for i in 0..rem {
+                    tmp[i] = src[n_blocks * 32 + i]
                 }
                 quantize_q4_0(tmp, mut dst[(n_blocks * 18)..((n_blocks + 1) * 18)])
             }
@@ -75,10 +67,7 @@ fn unpack_kv_vec(src: [u8], mode: KvQuantMode, n: u64, mut dst: [f32]) {
             }
             let rem = n - n_blocks * 32
             if rem > 0 {
-                let tmp: Vec<f32> = []
-                for _i in 0..32u64 {
-                    tmp.push(0.0)
-                }
+                let tmp: [f32; 32] = [0.0; 32]
                 dequantize_q8_0(src[(n_blocks * 34)..((n_blocks + 1) * 34)], mut tmp)
                 for i in 0..rem {
                     dst[n_blocks * 32 + i] = tmp[i]
@@ -92,10 +81,7 @@ fn unpack_kv_vec(src: [u8], mode: KvQuantMode, n: u64, mut dst: [f32]) {
             }
             let rem = n - n_blocks * 32
             if rem > 0 {
-                let tmp: Vec<f32> = []
-                for _i in 0..32u64 {
-                    tmp.push(0.0)
-                }
+                let tmp: [f32; 32] = [0.0; 32]
                 dequantize_q4_0(src[(n_blocks * 18)..((n_blocks + 1) * 18)], mut tmp)
                 for i in 0..rem {
                     dst[n_blocks * 32 + i] = tmp[i]

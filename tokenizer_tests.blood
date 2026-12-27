@@ -10,6 +10,15 @@ fn make_bpe_test_tokenizer(toks: Vec<str>, merges: Vec<str>) -> Tokenizer {
         }
         tok_map.insert(move t, i)
     }
+    let special_first: Vec<bool> = Vec.with_capacity<bool>(256)
+    for _i in 0..256u64 {
+        special_first.push(false)
+    }
+    for i in 0..specials.len() {
+        if specials[i].len() > 0 {
+            special_first[specials[i].byte(0).to_u64()] = true
+        }
+    }
     let merge_map: Map<str, u64> = Map.new()
     for i in 0..merges.len() {
         merge_map.insert(merges[i].clone(), i)
@@ -20,6 +29,7 @@ fn make_bpe_test_tokenizer(toks: Vec<str>, merges: Vec<str>) -> Tokenizer {
         token_to_id: move tok_map,
         merges: move merge_map,
         special_tokens: move specials,
+        special_first_byte: move special_first,
         byte_to_sym: move b2s,
         sym_to_byte: move s2b,
         is_byte_bpe: true,

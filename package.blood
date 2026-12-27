@@ -6,10 +6,14 @@ Package {
         symbols: [
             "inkling_split_bpe",
             "inkling_metal_init",
+            "inkling_metal_live_count",
+            "inkling_metal_live_bytes",
             "inkling_metal_register_buf",
             "inkling_metal_release_buf",
             "inkling_metal_gemv",
             "inkling_metal_gemv_buf",
+            "inkling_metal_gemv_batch",
+            "inkling_metal_concurrent_selfcheck",
         ]
         macos: Link {
             c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m"]

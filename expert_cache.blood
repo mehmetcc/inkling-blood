@@ -233,14 +233,21 @@ pub fn ExpertCache.ensure_expert(mut cache: ExpertCache, fd: std.os.Fd, layer_id
 
     let gu_raw = std.sys.Fs.read_exact_at(fd, gu_off, desc.gate_up_stride_bytes)?
     let dn_raw = std.sys.Fs.read_exact_at(fd, dn_off, desc.down_stride_bytes)?
+    let gu_len = gu_raw.len()
+    let dn_len = dn_raw.len()
     let gu_mtl = if cache.use_metal { metal_register_matrix(desc.gate_up_ty, gu_raw, desc.gate_up_cols) } else { 0 }
     let dn_mtl = if cache.use_metal { metal_register_matrix(desc.down_ty, dn_raw, desc.down_cols) } else { 0 }
+    // Single-copy unified memory: drop host Vec<u8> once resident in MTLBuffer
+    if gu_mtl != 0 {
+        gu_raw = []
+    }
+    if dn_mtl != 0 {
+        dn_raw = []
+    }
 
-    let resident = gu_raw.len() + dn_raw.len()
-        + (if gu_mtl != 0 { gu_raw.len() } else { 0 })
-        + (if dn_mtl != 0 { dn_raw.len() } else { 0 })
+    let resident = gu_len + dn_len
     cache.misses += 1
-    cache.bytes_read += gu_raw.len() + dn_raw.len()
+    cache.bytes_read += resident
     cache.resident_bytes += resident
 
     let new_idx = cache.slabs.len()
