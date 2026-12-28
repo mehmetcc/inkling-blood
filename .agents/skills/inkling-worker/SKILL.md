@@ -201,3 +201,25 @@ What `run_queue.py` guarantees automatically:
 - **Hardware watchdog.** The runner samples local macOS pressure, net swap usage, and cumulative swap-outs at startup, during generation and verification (including the final gate), and at phase boundaries. During active work it polls about every two seconds. Red pressure, unavailable host telemetry, or either swap measure exceeding `max_swap_growth_mb` halts the invocation. The default limit is 512 MiB. Zero permits zero growth. Swap counters are system-wide and each explicit resume starts a fresh measurement interval.
 - **Build memory policy.** Choose `unload` for heavy native builds, including `final_verify_memory`. The runner requires the daemon to confirm the requested memory state before launching the command. A health stop terminates the active verifier process group and requests daemon unload. The runner saves a health halt before contacting the daemon for cleanup. A busy daemon can finish its current decode before processing unload. A shrink target of zero selects the model’s one-expert floor on daemons that report byte-accurate cache sizes. Use `--resume` after resolving the reported issue.
 - **Morning handoff (`tasks.json.report.md`).** Inspect the halt reason, final verification result, sampled pressure, cumulative swap-outs, and net swap delta. The daemon footprint is sampled between tasks. Swap-out volume measures system paging and excludes ordinary compiler and filesystem writes.
+
+---
+
+## 7. Harness & Overnight Automation Precautions
+
+When an external harness (shell wrapper, CI/cron runner, `/goal`, Claude Code, Codex, OpenCode, etc.) drives `inkling serve` + `run_queue.py` unattended, enforce these rules:
+
+1. **Preflight host checks before launching:**
+   - Start `inkling serve` with `--expert-cache-mb 0` (elastic guardian) and `--idle-timeout 600` (guarantees Metal buffers drop to `0 MB` even if the harness crashes).
+   - Check `GET /health` (`vm_pressure == 1`) and `df -h /` (keep **>= 30–50 GiB** free on the SSD so NVMe wear-leveling and macOS VM headroom stay healthy).
+   - Optionally snapshot `smartctl -a disk0 | grep "Data Units Written"` (if `smartmontools` is installed) before and after the run to verify exact physical SSD writes.
+2. **Pick the right swap-out cap:**
+   - `--max-swap-growth-mb 0`: strict zero-swap proof runs (halts on the first 16 KB page swapped out).
+   - `--max-swap-growth-mb 64` (or `128`): recommended for unattended overnight runs — ignores stray macOS background daemon noise while still hard-capping swap writes to `< 0.12 GiB`.
+3. **Respect `run_queue.py` exit codes (never blind-loop on exit `3`):**
+   - `0`: all tasks passed (including `final_verify_cmd`).
+   - `1`: queue completed with `>= 1` quarantined (`blocked`) task or failed `final_verify_cmd` → read `<queue>.report.md` and hand only the blocked items to the planner/user.
+   - `2`: invalid `tasks.json` or bad arguments → fix queue spec before retrying.
+   - `3`: **hardware health halt** (red pressure, swap cap hit, or unconfirmed `shrink`/`unload`) — Metal buffers were already unloaded; **do NOT auto-restart in a tight loop**. Stop and report `<queue>.report.md`, or only `--resume` after `vm_pressure` returns to `1` and RAM is freed.
+4. **Sequential execution & clean shutdown:**
+   - Never run two queues or parallel completion requests against the same `inkling serve` instance.
+   - Keep `"unload_on_finish": true` (or call `POST /admin/unload` in the harness `trap`/`finally` block) so the Mac wakes up with `metal_live_bufs = 0` and `metal_arena_chunks = 0`.
