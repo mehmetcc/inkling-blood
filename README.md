@@ -284,6 +284,7 @@ Safe daily-driver baseline for a 16 GB Apple M3:
 | `csrc/http_server.m` | POSIX TCP HTTP/1.1 + SSE server bridge (`poll` idle ticks, `SIGPIPE`-safe, clean `SIGINT`/`SIGTERM` shutdown) |
 | `csrc/pretokenizer.m` | Zero-substring-alloc Foundation Unicode BPE pre-tokenizer (GPT-2 & o200k) |
 | `scripts/download-model.sh` | Standalone resumable Hugging Face GGUF downloader |
+| `.agents/skills/inkling-worker/` | Antigravity planner-worker skill (`SKILL.md` + `ask_inkling.py` streaming/direct-to-file client) |
 | `tests/*_tests.blood` | 45 native unit, tokenizer, HTTP/JSON, cache, 19-format Metal GPU, NEON KV, LCP prefix, speculative rollback & E2E tests |
 
 ---
