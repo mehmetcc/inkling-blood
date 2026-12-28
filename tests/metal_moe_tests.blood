@@ -1,0 +1,328 @@
+namespace inkling
+
+test "ngram drafter and multi-slot lcp prefix cache" {
+    let hist: Vec<u64> = [10, 20, 30, 40, 50, 60, 70, 80, 20, 30, 40, 50]
+    let out = make_zero_u64s(3)
+    // High-confidence 4-gram suffix [20, 30, 40, 50] matches index 1 -> drafts [60, 70, 80]
+    let n = draft_ngram_tokens(hist, 3, mut out)
+    assert n == 3
+    assert out[0] == 60
+    assert out[1] == 70
+    assert out[2] == 80
+
+    let pc = prefix_cache_new(3)
+    pc.put(KvPrefixSnapshot { token_ids: [1, 2], slots: [], conv_state: [] }, true)
+    pc.put(KvPrefixSnapshot { token_ids: [1, 2, 3, 4, 5], slots: [], conv_state: [] }, false)
+    pc.put(KvPrefixSnapshot { token_ids: [1, 2, 9], slots: [], conv_state: [] }, false)
+    // Must pick the longest strict prefix [1, 2, 3, 4, 5] (index 1)
+    let hit = pc.find_longest_prefix([1, 2, 3, 4, 5, 6, 7])
+    assert hit is .Some(1)
+    // Unrelated suffix still hits pinned system prompt [1, 2] (index 0)
+    let hit2 = pc.find_longest_prefix([1, 2, 88, 99])
+    assert hit2 is .Some(0)
+}
+
+fn run_speculative_verify_exact_greedy() -> bool needs { std.sys.Env, std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    if !metal_available() {
+        return true
+    }
+    let tmp = std.r#test.TempDir.with_prefix("inkling_spec_")?
+    defer { close_tempdir_quiet(move tmp) }
+    let path = tmp.join("spec.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.NVFP4)?
+
+    let m = load_inkling_model(path, BackendKind.Metal)?
+    defer { m.release_metal() }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    // Reference: normal single-token greedy decode for 14 steps (crosses SWA window=8!)
+    let ec1 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    defer { ec1.release_metal() }
+    let kv1 = kv_cache_new(m.cfg, 64, KvQuantMode.Q4_0)
+    let sc1 = scratch_new(m.cfg, 64)
+    let prompt: Vec<u64> = [0, 1, 2, 3, 4, 5, 1, 2, 3]
+    forward_prefill_batch(m, prompt, fd, mut ec1, mut kv1, mut sc1)?
+    let ref_ids: Vec<u64> = []
+    let pos1 = prompt.len()
+    for _step in 0..10u64 {
+        let tid = argmax_logits(sc1.logits, m.cfg.vocab_size_unpadded)
+        ref_ids.push(tid)
+        forward_token(m, tid, pos1, fd, mut ec1, mut kv1, mut sc1)?
+        pos1 += 1
+    }
+
+    // Speculative path: force both partial-accept AND full-accept verification batches + SWA rollback!
+    let ec2 = expert_cache_new_with_metal(m.expert_descs, m.streamed_expert_total_bytes, true)
+    defer { ec2.release_metal() }
+    let kv2 = kv_cache_new(m.cfg, 64, KvQuantMode.Q4_0)
+    let sc2 = scratch_new(m.cfg, 64)
+    let spec = spec_scratch_new(m.cfg, kv2.conv_state.len())
+    forward_prefill_batch(m, prompt, fd, mut ec2, mut kv2, mut sc2)?
+    let got_ids: Vec<u64> = []
+    let pos2 = prompt.len()
+    let v_pad = m.cfg.vocab_size_padded
+    let v_unpad = m.cfg.vocab_size_unpadded
+    let conv_len = kv2.conv_state.len()
+    while got_ids.len() < 10 {
+        let t0 = argmax_logits(sc2.logits, v_unpad)
+        got_ids.push(t0)
+        if got_ids.len() >= 10 { break }
+        // Deliberately test a 3-token draft (1st matches ref if available, 2nd intentionally wrong on even steps!)
+        let idx = got_ids.len()
+        let d0 = ref_ids[idx]
+        let d1 = if (idx & 1) == 0 { (ref_ids[if idx + 1 < 10 { idx + 1 } else { idx }] + 7) % v_unpad } else { ref_ids[if idx + 1 < 10 { idx + 1 } else { idx }] }
+        let rem = 10 - got_ids.len()
+        let nd: u64 = if rem >= 2 { 2 } else { 1 }
+        spec.batch_ids[0] = t0
+        spec.batch_ids[1] = d0
+        spec.batch_ids[2] = d1
+        spec.draft_ids[0] = d0
+        spec.draft_ids[1] = d1
+        let rb = kv2.save_rollback(pos2, 1 + nd)
+        forward_verify_batch(m, spec.batch_ids[0..(1 + nd)], pos2, fd, mut ec2, mut kv2, mut sc2, mut spec)?
+        let acc: u64 = 0
+        for j in 0..nd {
+            let vo = j * v_pad
+            let pred = argmax_logits(spec.verify_logits[vo..(vo + v_unpad)], v_unpad)
+            if pred == spec.draft_ids[j] {
+                got_ids.push(pred)
+                acc += 1
+            } else {
+                break
+            }
+        }
+        if acc < nd {
+            kv2.rollback_to(rb, 1 + acc, spec.conv_snaps[(acc * conv_len)..((acc + 1) * conv_len)])
+        }
+        let fvo = acc * v_pad
+        copy_f32(spec.verify_logits[fvo..(fvo + v_unpad)], mut sc2.logits[0..v_unpad])
+        pos2 += 1 + acc
+    }
+
+    // Also test elastic resize_budget down to 2 slabs and verify zero Metal leaks!
+    ec2.resize_budget(ec2.min_slab_bytes * 2)
+    let shrunk_ok = ec2.resident_bytes <= ec2.min_slab_bytes * 2
+
+    if got_ids.len() != ref_ids.len() || !shrunk_ok {
+        return false
+    }
+    for i in 0..ref_ids.len() {
+        if got_ids[i] != ref_ids[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "e2e speculative verify rollback and elastic cache resize match exact greedy" {
+    provide { std.sys.Host, MetalHost } {
+        let ok = try {
+            run_speculative_verify_exact_greedy()?
+        } catch {
+            std.sys.IoError { .. } => false,
+            GgufError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "chunked metal arena releases physical chunks on elastic resize" {
+    provide { MetalHost } {
+        if !metal_available() {
+            assert true
+            return
+        }
+        let base_live = metal_live_count()
+        let base_bytes = metal_live_bytes()
+        let base_chunks = metal_arena_chunks()
+
+        // Match real Inkling-2-Mini NVFP4 expert slab sizes:
+        // gu = 2304 * (2304/64 * 36) = 2,985,984 B, dn = 2304 * (1152/64 * 36) = 1,492,992 B
+        let gu_len: u64 = 2985984
+        let dn_len: u64 = 1492992
+        let slab_len = gu_len + dn_len
+        let desc = LayerExpertDesc {
+            layer_idx: 0,
+            is_loop_core: true,
+            gate_up_abs_off: 0,
+            gate_up_stride_bytes: gu_len,
+            gate_up_ty: GgmlType.NVFP4,
+            gate_up_cols: 2304,
+            down_abs_off: 0,
+            down_stride_bytes: dn_len,
+            down_ty: GgmlType.NVFP4,
+            down_cols: 1152,
+        }
+        let ec = expert_cache_new_with_metal([desc], slab_len * 20, true)
+        defer { ec.release_metal() }
+
+        // Populate 18 slabs (~80.6 MB total) so both gu and dn span multiple 32 MB arena chunks
+        for ei in 0..18u64 {
+            let gu_h = metal_alloc_buffer(gu_len)
+            let dn_h = metal_alloc_buffer(dn_len)
+            assert gu_h != 0 && dn_h != 0
+            assert metal_handle_chunk(gu_h) >= 0
+            assert metal_handle_chunk(dn_h) >= 0
+            let k = expert_key(0, ei)
+            let idx = ec.slabs.len()
+            ec.slabs.push(ExpertSlab {
+                key: k,
+                layer_idx: 0,
+                expert_id: ei,
+                is_loop_core: true,
+                gate_up_bytes: [],
+                down_bytes: [],
+                gate_up_mtl: gu_h,
+                down_mtl: dn_h,
+                gate_up_len: gu_len,
+                down_len: dn_len,
+                byte_len: slab_len,
+                last_used: ei + 1,
+                use_count: 1,
+            })
+            ec.key_to_idx.insert(k, idx)
+            ec.resident_bytes += slab_len
+        }
+        let peak_chunks = metal_arena_chunks()
+        assert peak_chunks >= base_chunks + 3
+
+        // Elastic shrink down to 2 slabs: upper chunks must drain and release immediately!
+        ec.resize_budget(slab_len * 2)
+        assert ec.resident_bytes <= slab_len * 2
+        let shrunk_chunks = metal_arena_chunks()
+        assert shrunk_chunks < peak_chunks
+
+        // Full teardown releases every single chunk and handle with zero leaks
+        ec.release_metal()
+        assert metal_arena_chunks() == base_chunks
+        assert metal_live_count() == base_live
+        assert metal_live_bytes() == base_bytes
+    }
+}
+
+test "async hit miss moe overlap matches sync and cpu for nvfp4 and q4k" {
+    provide { MetalHost } {
+        if !metal_available() {
+            assert true
+            return
+        }
+        let base_live = metal_live_count()
+        let base_bytes = metal_live_bytes()
+
+        // 1) NVFP4 fused 2-wave path (2 hits async + 2 misses finish, PLUS 4-hit / 0-miss async)
+        let d_nv: u64 = 64
+        let n_ff_nv: u64 = 64
+        let x_nv = make_f32_vec(d_nv, 0.27)
+        let ws: Vec<f32> = [0.35, 0.30, 0.20, 0.15]
+        let gu_scales: Vec<f32> = [0.8, 1.1, 0.6, 1.4]
+        let gu_hs: Vec<u64> = []
+        let dn_hs: Vec<u64> = []
+        for k in 0..4u64 {
+            let gu = expert_bytes_seeded(2 * n_ff_nv, d_nv, 1, 1.1 + k.to_f32() * 1.7, 0.2, GgmlType.NVFP4)
+            let dn = expert_bytes_seeded(d_nv, n_ff_nv, 1, 3.2 + k.to_f32() * 1.3, 0.2, GgmlType.NVFP4)
+            gu_hs.push(metal_register_matrix(GgmlType.NVFP4, gu, d_nv))
+            dn_hs.push(metal_register_matrix(GgmlType.NVFP4, dn, n_ff_nv))
+        }
+        let out_sync = zeros_f32(d_nv)
+        assert metal_moe_layer(GgmlType.NVFP4, GgmlType.NVFP4, gu_hs, dn_hs, gu_scales, ws, x_nv, mut out_sync, n_ff_nv, d_nv, 4.0, 25.0)
+
+        // Split 2 hits (begin_async) + 2 misses (finish with add_to_out=1)
+        let hit_gu: Vec<u64> = [gu_hs[0], gu_hs[2]]
+        let hit_dn: Vec<u64> = [dn_hs[0], dn_hs[2]]
+        let hit_w: Vec<f32> = [ws[0], ws[2]]
+        let hit_s: Vec<f32> = [gu_scales[0], gu_scales[2]]
+        let miss_gu: Vec<u64> = [gu_hs[1], gu_hs[3]]
+        let miss_dn: Vec<u64> = [dn_hs[1], dn_hs[3]]
+        let miss_w: Vec<f32> = [ws[1], ws[3]]
+        let miss_s: Vec<f32> = [gu_scales[1], gu_scales[3]]
+        let out_async = zeros_f32(d_nv)
+        assert metal_moe_begin_async(GgmlType.NVFP4, GgmlType.NVFP4, hit_gu, hit_dn, hit_s, hit_w, x_nv, n_ff_nv, d_nv, 4.0, 25.0)
+        assert metal_moe_finish(GgmlType.NVFP4, GgmlType.NVFP4, miss_gu, miss_dn, miss_s, miss_w, mut out_async, n_ff_nv, d_nv, 4.0, 25.0)
+        for i in 0..d_nv {
+            assert approx_eq(out_sync[i], out_async[i], 0.01)
+        }
+
+        // Pure-hit async (4 hits + 0 misses)
+        let empty_u64: Vec<u64> = []
+        let empty_f32: Vec<f32> = []
+        let out_hits_only = zeros_f32(d_nv)
+        assert metal_moe_begin_async(GgmlType.NVFP4, GgmlType.NVFP4, gu_hs, dn_hs, gu_scales, ws, x_nv, n_ff_nv, d_nv, 4.0, 25.0)
+        assert metal_moe_finish(GgmlType.NVFP4, GgmlType.NVFP4, empty_u64, empty_u64, empty_f32, empty_f32, mut out_hits_only, n_ff_nv, d_nv, 4.0, 25.0)
+        for i in 0..d_nv {
+            assert approx_eq(out_sync[i], out_hits_only[i], 0.01)
+        }
+        for k in 0..4u64 {
+            metal_release_buffer(gu_hs[k])
+            metal_release_buffer(dn_hs[k])
+        }
+
+        // 2) Generic non-NVFP4 path (Q4_K, NR=2, 256 cols): 2 hits + 2 misses matches sync
+        let d_k: u64 = 256
+        let n_ff_k: u64 = 256
+        let x_k = make_f32_vec(d_k, 0.19)
+        let k_gu_hs: Vec<u64> = []
+        let k_dn_hs: Vec<u64> = []
+        for k in 0..4u64 {
+            let gu = make_zero_bytes(2 * n_ff_k * 144)
+            for r in 0..(2 * n_ff_k) {
+                let off = r * 144
+                write_f16_le(mut gu, off, 0.05 + k.to_f32() * 0.01)
+                write_f16_le(mut gu, off + 2, 0.02)
+                for j in 4..144u64 { gu[off + j] = ((r * 13 + j * 7 + k * 29 + 5) & 0xFF).to_u8() }
+            }
+            let dn = make_zero_bytes(d_k * 144)
+            for r in 0..d_k {
+                let off = r * 144
+                write_f16_le(mut dn, off, 0.04 + k.to_f32() * 0.01)
+                write_f16_le(mut dn, off + 2, 0.015)
+                for j in 4..144u64 { dn[off + j] = ((r * 17 + j * 11 + k * 31 + 3) & 0xFF).to_u8() }
+            }
+            k_gu_hs.push(metal_register_matrix(GgmlType.Q4_K, gu, d_k))
+            k_dn_hs.push(metal_register_matrix(GgmlType.Q4_K, dn, n_ff_k))
+        }
+        let k_sync = zeros_f32(d_k)
+        assert metal_moe_layer(GgmlType.Q4_K, GgmlType.Q4_K, k_gu_hs, k_dn_hs, gu_scales, ws, x_k, mut k_sync, n_ff_k, d_k, 4.0, 25.0)
+        let k_hit_gu: Vec<u64> = [k_gu_hs[0], k_gu_hs[1]]
+        let k_hit_dn: Vec<u64> = [k_dn_hs[0], k_dn_hs[1]]
+        let k_hit_w: Vec<f32> = [ws[0], ws[1]]
+        let k_hit_s: Vec<f32> = [gu_scales[0], gu_scales[1]]
+        let k_miss_gu: Vec<u64> = [k_gu_hs[2], k_gu_hs[3]]
+        let k_miss_dn: Vec<u64> = [k_dn_hs[2], k_dn_hs[3]]
+        let k_miss_w: Vec<f32> = [ws[2], ws[3]]
+        let k_miss_s: Vec<f32> = [gu_scales[2], gu_scales[3]]
+        let k_async = zeros_f32(d_k)
+        assert metal_moe_begin_async(GgmlType.Q4_K, GgmlType.Q4_K, k_hit_gu, k_hit_dn, k_hit_s, k_hit_w, x_k, n_ff_k, d_k, 4.0, 25.0)
+        assert metal_moe_finish(GgmlType.Q4_K, GgmlType.Q4_K, k_miss_gu, k_miss_dn, k_miss_s, k_miss_w, mut k_async, n_ff_k, d_k, 4.0, 25.0)
+        for i in 0..d_k {
+            assert approx_eq(k_sync[i], k_async[i], 0.02)
+        }
+        for k in 0..4u64 {
+            metal_release_buffer(k_gu_hs[k])
+            metal_release_buffer(k_dn_hs[k])
+        }
+
+        // 3) Odd-row guard for NR=2 Q4_K & Q6_K matvec (n_rows = 17, n_cols = 256)
+        let odd_r: u64 = 17
+        let b4k_odd = make_zero_bytes(odd_r * 144)
+        let b6k_odd = make_zero_bytes(odd_r * 210)
+        for r in 0..odd_r {
+            write_f16_le(mut b4k_odd, r * 144, 0.2 + r.to_f32() * 0.03)
+            write_f16_le(mut b4k_odd, r * 144 + 2, 0.05)
+            for j in 4..144u64 { b4k_odd[r * 144 + j] = ((r * 19 + j * 13 + 7) & 0xFF).to_u8() }
+            for j in 0..208u64 { b6k_odd[r * 210 + j] = ((r * 29 + j * 17 + 11) & 0xFF).to_u8() }
+            write_f16_le(mut b6k_odd, r * 210 + 208, 0.04 + r.to_f32() * 0.01)
+        }
+        let o_cpu = zeros_f32(odd_r)
+        let o_gpu = zeros_f32(odd_r)
+        matvec_typed(GgmlType.Q4_K, b4k_odd, 0, odd_r, 256, x_k, mut o_cpu)
+        assert metal_matvec(GgmlType.Q4_K, b4k_odd, odd_r, 256, x_k, mut o_gpu)
+        for r in 0..odd_r { assert approx_eq(o_cpu[r], o_gpu[r], 0.05) }
+        matvec_typed(GgmlType.Q6_K, b6k_odd, 0, odd_r, 256, x_k, mut o_cpu)
+        assert metal_matvec(GgmlType.Q6_K, b6k_odd, odd_r, 256, x_k, mut o_gpu)
+        for r in 0..odd_r { assert approx_eq(o_cpu[r], o_gpu[r], 0.05) }
+
+        assert metal_live_count() == base_live
+        assert metal_live_bytes() == base_bytes
+    }
+}

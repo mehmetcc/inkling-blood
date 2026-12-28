@@ -1,0 +1,229 @@
+namespace inkling
+
+fn bench_one_shape(name: str, ty: GgmlType, n_rows: u64, n_cols: u64, iters: u64, use_metal: bool) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let rb = ggml_row_bytes(ty, n_cols)
+    let total_bytes = n_rows * rb
+    let raw = make_zero_bytes(total_bytes)
+    // Seed non-zero weights so shaders do real arithmetic
+    let stride: u64 = if total_bytes > 4096 { total_bytes / 4096 } else { 1 }
+    let idx: u64 = 0
+    while idx < total_bytes {
+        raw[idx] = ((idx * 17 + 3) & 0xFF).to_u8()
+        idx += stride
+    }
+    let x = zeros_f32(n_cols)
+    for i in 0..n_cols {
+        x[i] = std.f32.sin(i.to_f32() * 0.13) * 0.25
+    }
+    let out = zeros_f32(n_rows)
+
+    let h: u64 = if use_metal { metal_register_matrix(ty, raw, n_cols) } else { 0 }
+    defer {
+        metal_release_buffer(h)
+    }
+
+    // Warmup
+    if use_metal && h != 0 {
+        let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+    } else {
+        matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+    }
+
+    let t0 = std.perf.now_ns()
+    for _it in 0..iters {
+        if use_metal && h != 0 {
+            let _ = metal_matvec_handle(ty, h, n_rows, n_cols, x, mut out)
+        } else {
+            matvec_typed(ty, raw, 0, n_rows, n_cols, x, mut out)
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let ms_per = elapsed_ns.to_f64() / (iters.to_f64() * 1000000.0)
+    let gb_s = if elapsed_ns > 0 {
+        (total_bytes.to_f64() * iters.to_f64()) / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let ms_w = ms_per.to_u64()
+    let ms_f = ((ms_per - ms_w.to_f64()) * 100.0).to_u64()
+    let pad_ms = if ms_f < 10 { "0" } else { "" }
+    let bw_w = gb_s.to_u64()
+    let bw_f = ((gb_s - bw_w.to_f64()) * 10.0).to_u64()
+    let _ = out[0].black_box()
+    print_line("  $name (${ggml_type_name(ty)}, ${n_rows}x${n_cols}, ${fmt_mb(total_bytes)}): ${ms_w}.${pad_ms}${ms_f} ms/op (${bw_w}.${bw_f} GB/s)")?
+}
+
+fn bench_moe_layer(name: str, ty: GgmlType, top_k: u64, d: u64, n_ff: u64, iters: u64, use_metal: bool) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let gu_bytes = (2 * n_ff) * ggml_row_bytes(ty, d)
+    let dn_bytes = d * ggml_row_bytes(ty, n_ff)
+    let per_exp_bytes = gu_bytes + dn_bytes
+    let total_bytes = per_exp_bytes * top_k
+
+    let gu_raw = make_zero_bytes(gu_bytes)
+    let dn_raw = make_zero_bytes(dn_bytes)
+    let s1: u64 = if gu_bytes > 2048 { gu_bytes / 2048 } else { 1 }
+    let i: u64 = 0
+    while i < gu_bytes {
+        gu_raw[i] = ((i * 17 + 5) & 0xFF).to_u8()
+        i += s1
+    }
+    let s2: u64 = if dn_bytes > 2048 { dn_bytes / 2048 } else { 1 }
+    i = 0
+    while i < dn_bytes {
+        dn_raw[i] = ((i * 23 + 9) & 0xFF).to_u8()
+        i += s2
+    }
+
+    let x = zeros_f32(d)
+    for j in 0..d {
+        x[j] = std.f32.sin(j.to_f32() * 0.11) * 0.25
+    }
+    let out = zeros_f32(d)
+    let weights = zeros_f32(top_k)
+    for k in 0..top_k {
+        weights[k] = 1.0 / top_k.to_f32()
+    }
+
+    if !use_metal {
+        let gu_out = zeros_f32(2 * n_ff)
+        let act = zeros_f32(n_ff)
+        let dn_out = zeros_f32(d)
+        let t0 = std.perf.now_ns()
+        for _it in 0..iters {
+            for j in 0..d { out[j] = 0.0 }
+            for k in 0..top_k {
+                matvec_typed(ty, gu_raw, 0, 2 * n_ff, d, x, mut gu_out)
+                for j in 0..n_ff { act[j] = situ_pair(gu_out[j], gu_out[n_ff + j], 4.0, 25.0) }
+                matvec_typed(ty, dn_raw, 0, d, n_ff, act, mut dn_out)
+                for j in 0..d { out[j] = std.f32.fma(weights[k], dn_out[j], out[j]) }
+            }
+        }
+        let ns = std.perf.now_ns() - t0
+        let ms = ns.to_f64() / (iters.to_f64() * 1000000.0)
+        let bw = if ns > 0 { (total_bytes.to_f64() * iters.to_f64()) / ns.to_f64() } else { 0.0 }
+        let ms_w = ms.to_u64()
+        let ms_f = ((ms - ms_w.to_f64()) * 100.0).to_u64()
+        let pad_ms = if ms_f < 10 { "0" } else { "" }
+        let bw_w = bw.to_u64()
+        let bw_f = ((bw - bw_w.to_f64()) * 10.0).to_u64()
+        let _ = out[0].black_box()
+        print_line("  $name (${ggml_type_name(ty)}, top-${top_k}, ${fmt_mb(total_bytes)}): ${ms_w}.${pad_ms}${ms_f} ms/layer (${bw_w}.${bw_f} GB/s)")?
+        return
+    }
+
+    let gu_hs: Vec<u64> = []
+    let dn_hs: Vec<u64> = []
+    for _k in 0..top_k {
+        gu_hs.push(metal_register_matrix(ty, gu_raw, d))
+        dn_hs.push(metal_register_matrix(ty, dn_raw, n_ff))
+    }
+    defer {
+        for k in 0..gu_hs.len() {
+            metal_release_buffer(gu_hs[k])
+        }
+        for k in 0..dn_hs.len() {
+            metal_release_buffer(dn_hs[k])
+        }
+    }
+
+    let gu_scales = zeros_f32(top_k)
+    for k in 0..top_k {
+        gu_scales[k] = 1.0
+    }
+
+    // Warmup
+    let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, gu_scales, weights, x, mut out, n_ff, d, 4.0, 25.0)
+    let t0 = std.perf.now_ns()
+    for _it in 0..iters {
+        let _ = metal_moe_layer(ty, ty, gu_hs, dn_hs, gu_scales, weights, x, mut out, n_ff, d, 4.0, 25.0)
+    }
+    let ns = std.perf.now_ns() - t0
+    let ms = ns.to_f64() / (iters.to_f64() * 1000000.0)
+    let bw = if ns > 0 { (total_bytes.to_f64() * iters.to_f64()) / ns.to_f64() } else { 0.0 }
+    let ms_w = ms.to_u64()
+    let ms_f = ((ms - ms_w.to_f64()) * 100.0).to_u64()
+    let pad_ms = if ms_f < 10 { "0" } else { "" }
+    let bw_w = bw.to_u64()
+    let bw_f = ((bw - bw_w.to_f64()) * 10.0).to_u64()
+    let _ = out[0].black_box()
+    print_line("  $name (${ggml_type_name(ty)}, top-${top_k}, ${fmt_mb(total_bytes)}, 1 cmdbuf): ${ms_w}.${pad_ms}${ms_f} ms/layer (${bw_w}.${bw_f} GB/s)")?
+}
+
+fn cmd_bench(backend: BackendKind) needs { std.sys.Stdio, MetalHost } fails { std.sys.IoError } {
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 SIMD-group GPU)" } else { "cpu" }
+    print_line("Inkling 2 Mini Production-Shape GEMV Benchmark [backend=$bname]")?
+    let iters: u64 = if use_metal { 40 } else { 8 }
+    bench_one_shape("attn_q   ", GgmlType.Q4_K, 3072, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.NVFP4, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ4_XS, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ3_S, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ3_XXS, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ2_S, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ4_NL, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q4_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q5_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q5_0, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q3_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q2_K, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_down ", GgmlType.Q6_K, 2304, 1280, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.Q8_0, 2560, 2304, iters, use_metal)?
+    if use_metal {
+        bench_one_shape("lm_head  ", GgmlType.Q6_K, 201024, 2304, 8, true)?
+    }
+    print_line("Inkling 2 Mini Full MoE Layer (8 active experts, d=2304, ff=1280):")?
+    let moe_iters: u64 = if use_metal { 20 } else { 2 }
+    bench_moe_layer("moe_layer", GgmlType.NVFP4, 8, 2304, 1280, moe_iters, use_metal)?
+    bench_moe_layer("moe_layer", GgmlType.IQ4_XS, 8, 2304, 1280, moe_iters, use_metal)?
+    bench_moe_layer("moe_layer", GgmlType.Q4_K, 8, 2304, 1280, moe_iters, use_metal)?
+    if use_metal {
+        let m_tok: u64 = 32
+        let nr: u64 = 2560
+        let nc: u64 = 2304
+        let raw = make_zero_bytes(nr * ggml_row_bytes(GgmlType.IQ4_XS, nc))
+        let h = metal_register_matrix(GgmlType.IQ4_XS, raw, nc)
+        defer { metal_release_buffer(h) }
+        let xm = zeros_f32(m_tok * nc)
+        let om = zeros_f32(m_tok * nr)
+        let _ = metal_matmul_handle(GgmlType.IQ4_XS, h, nr, nc, m_tok, xm, mut om)
+        let t0 = std.perf.now_ns()
+        for _it in 0..10u64 {
+            let _ = metal_matmul_handle(GgmlType.IQ4_XS, h, nr, nc, m_tok, xm, mut om)
+        }
+        let ms_x100 = (std.perf.now_ns() - t0) / 100000
+        let _ = om[0].black_box()
+        print_line("  prefill_gemm (iq4_xs, 32x2560x2304): ${ms_x100 / 100}.${ms_x100 % 100} ms/32tok")?
+    }
+}
+
+fn cmd_selftest(backend: BackendKind) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MetalHost, TokenizerHost } fails { std.sys.IoError, GgufError } {
+    let tmp = std.r#test.TempDir.with_prefix("inkling_selftest_")?
+    defer {
+        std.r#test.TempDir.close(move tmp) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: failed to remove temp dir")
+            },
+        }
+    }
+    let path = tmp.join("selftest.gguf")?
+    write_synthetic_inkling_gguf(path, GgmlType.Q4_0)?
+    let use_metal = match backend {
+        BackendKind.Metal => metal_available(),
+        BackendKind.Cpu => false,
+    }
+    let bname = if use_metal { "metal (M3 unified memory, single-copy, batched SIMD)" } else { "cpu" }
+    let eff_backend = if use_metal { BackendKind.Metal } else { BackendKind.Cpu }
+    print_line("Running Inkling 2 Mini (inkling2_loop) selftest [backend=$bname, experts=q4_0, kv=q8_0]...")?
+    let live_before = if use_metal { metal_live_count() } else { 0 }
+    let _ = run_inference(path, "hello world", 12, 64, 1, KvQuantMode.Q8_0, eff_backend, sampler_greedy())?
+    if use_metal {
+        let conc_ok = metal_concurrent_selfcheck()
+        let live_after = metal_live_count()
+        let bytes_after = metal_live_bytes()
+        print_line("Metal:  concurrent_4x=$conc_ok live_bufs=$live_after (delta=${live_after - live_before}) live_bytes=$bytes_after")?
+    }
+}
+

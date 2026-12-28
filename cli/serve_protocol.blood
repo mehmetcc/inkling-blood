@@ -1,0 +1,453 @@
+namespace inkling
+
+/// Configuration for the persistent `inkling serve` OpenAI-compatible HTTP daemon.
+pub struct ServeConfig {
+    pub model_path: str
+    pub host: str
+    pub port: u64
+    pub ctx_len: u64
+    pub expert_cache_mb: u64
+    pub kv_mode: KvQuantMode
+    pub backend: BackendKind
+    pub default_effort: str
+    pub idle_timeout_s: u64
+    pub speculative: bool
+}
+
+/// Parsed HTTP/1.1 request line + query + body.
+pub struct HttpReq {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub body: str
+}
+
+/// Parsed OpenAI `/v1/chat/completions` request payload.
+pub struct ChatReq {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+    pub max_tokens: u64
+    pub temperature: f32
+    pub top_p: f32
+    pub seed: u64
+    pub stream: bool
+    pub effort: str
+    pub stops: Vec<str>
+}
+
+/// Persistent warm model + Metal expert cache + multi-slot LCP prefix KV cache held in RAM while active.
+struct LoadedRuntime {
+    model: InklingModel
+    ec: ExpertCache
+    kv: KvCache
+    sc: ScratchBuffers
+    spec: SpecScratch
+    prefix_cache: PrefixCache
+    rec_max: u64
+    live_avail: u64
+}
+
+/// Mutable counters for `/health` telemetry.
+@derive(Copy)
+struct DaemonStats {
+    requests: u64
+    prefix_hits: u64
+    prefix_tokens_saved: u64
+    tokens_generated: u64
+    spec_drafted: u64
+    spec_accepted: u64
+}
+
+fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 {
+        return .None
+    }
+    for i in 0..(raw.len() - 3) {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+/// Parse an HTTP/1.1 request buffer into `(method, normalized_path, body)`.
+pub fn parse_http_request(raw: [u8]) -> Option<HttpReq> {
+    let .Some(hdr_end) = find_header_end(raw) else { return .None }
+    let hdr_str = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = hdr_str.lines()
+    if lines.len() == 0 {
+        return .None
+    }
+    let req_line = lines[0].trim()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let raw_path = parts[1]
+    let qfind = try raw_path.find("?")
+    let (path, query) = if qfind is .Ok(qpos) {
+        (raw_path[0..qpos].clone(), raw_path[(qpos + 1)..raw_path.len()].clone())
+    } else {
+        (raw_path.clone(), "")
+    }
+    let body = if hdr_end < raw.len() {
+        std.text.from_utf8_slice(raw[hdr_end..raw.len()]) catch {
+            std.Malformed { .. } => return .None,
+        }
+    } else {
+        ""
+    }
+    .Some(HttpReq { method: move method, path: move path, query: move query, body: move body })
+}
+
+/// Parse `target_mb` for `POST /admin/shrink` from JSON body (`{"target_mb": N}`)
+/// or query string (`target_mb=N`), defaulting to 1024 MB.
+pub fn parse_shrink_target_mb(query: str, body: str) -> u64 {
+    let trimmed = body.trim()
+    if trimmed.len() > 0 {
+        let parsed = try std.json.Value.parse(trimmed)
+        if parsed is .Ok(root) {
+            if root.get_view("target_mb") is .Some(tv) {
+                if tv.as_u64() is .Some(n) {
+                    return n
+                }
+                if tv.as_f64() is .Some(f) && f >= 0.0 {
+                    return f.to_u64()
+                }
+            }
+        }
+    }
+    if query.len() > 0 {
+        let pairs = query.split("&")
+        for i in 0..pairs.len() {
+            let p = pairs[i]
+            if p.starts_with("target_mb=") {
+                let val = p[10..p.len()]
+                let parsed_u: Option<u64> = try std.num.parse_u64(val)
+                if parsed_u is .Some(n) {
+                    return n
+                }
+            }
+        }
+    }
+    1024
+}
+
+fn extract_message_content(msg_val: view std.json.Value) -> str {
+    let .Some(cv) = msg_val.get_view("content") else { return "" }
+    if cv.as_str() is .Some(s) {
+        return s
+    }
+    if cv.is_array() {
+        let out: str = ""
+        for i in 0..cv.len() {
+            if cv.at_view(i) is .Some(part) {
+                if part.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(ts) {
+                        out.push(ts)
+                    }
+                }
+            }
+        }
+        return out
+    }
+    ""
+}
+
+/// Parse an OpenAI-compatible `/v1/chat/completions` JSON body.
+pub fn parse_chat_completion_req(body: str, default_effort: str) -> Result<ChatReq, str> {
+    let root = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON request body"),
+    }
+    if !root.is_object() {
+        return .Err("request body must be a JSON object")
+    }
+    let model = if root.get_view("model") is .Some(mv) {
+        mv.as_str() ?? "inkling-2-mini"
+    } else {
+        "inkling-2-mini"
+    }
+    let .Some(msgs_val) = root.get_view("messages") else {
+        return .Err("missing required 'messages' array")
+    }
+    if !msgs_val.is_array() || msgs_val.len() == 0 {
+        return .Err("'messages' must be a non-empty array")
+    }
+    let messages: Vec<ChatMessage> = Vec.with_capacity<ChatMessage>(msgs_val.len())
+    for i in 0..msgs_val.len() {
+        if msgs_val.at_view(i) is .Some(item) {
+            let role = if item.get_view("role") is .Some(rv) {
+                rv.as_str() ?? "user"
+            } else {
+                "user"
+            }
+            let content = extract_message_content(item)
+            messages.push(ChatMessage { role: move role, content: move content })
+        }
+    }
+    let max_tokens: u64 = if root.get_view("max_completion_tokens") is .Some(v) {
+        v.as_u64() ?? 512
+    } else if root.get_view("max_tokens") is .Some(v) {
+        v.as_u64() ?? 512
+    } else {
+        512
+    }
+    let temperature: f32 = if root.get_view("temperature") is .Some(v) {
+        (v.as_f64() ?? 0.0).to_f32()
+    } else {
+        0.0
+    }
+    let top_p: f32 = if root.get_view("top_p") is .Some(v) {
+        (v.as_f64() ?? 0.9).to_f32()
+    } else {
+        0.9
+    }
+    let seed: u64 = if root.get_view("seed") is .Some(v) {
+        v.as_u64() ?? 42
+    } else {
+        42
+    }
+    let stream: bool = if root.get_view("stream") is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+    let effort_raw = if root.get_view("reasoning_effort") is .Some(v) {
+        v.as_str() ?? default_effort.clone()
+    } else if root.get_view("effort") is .Some(v) {
+        v.as_str() ?? default_effort.clone()
+    } else {
+        default_effort.clone()
+    }
+    let stops: Vec<str> = []
+    if root.get_view("stop") is .Some(sv) {
+        if sv.as_str() is .Some(s) {
+            if s.len() > 0 { stops.push(move s) }
+        } else if sv.is_array() {
+            for i in 0..sv.len() {
+                if sv.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        if s.len() > 0 { stops.push(move s) }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(ChatReq {
+        model: move model,
+        messages: move messages,
+        max_tokens: max_tokens,
+        temperature: temperature,
+        top_p: top_p,
+        seed: seed,
+        stream: stream,
+        effort: normalize_effort(effort_raw),
+        stops: move stops,
+    })
+}
+
+fn build_error_json(msg: str, err_type: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("message", msg)
+    w.field_str("type", err_type)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_models_json(model_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("object", "list")
+    w.key("data")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", model_id)
+    w.field_str("object", "model")
+    w.field_str("owned_by", "thinkingmachines")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn build_health_json(
+    cfg: ServeConfig,
+    rt_opt: Option<LoadedRuntime>,
+    stats: DaemonStats,
+) -> str needs { MetalHost } {
+    let phys_mb = sys_phys_footprint() / (1024 * 1024)
+    let avail_mb = sys_available_ram() / (1024 * 1024)
+    let rec_mb = metal_recommended_max_bytes() / (1024 * 1024)
+    let pressure = sys_memory_pressure()
+    let live_bufs = metal_live_count()
+    let arena_chunks = metal_arena_chunks()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.field_bool("loaded", rt_opt.is_some())
+    w.field_str("model", cfg.model_path)
+    w.field_u64("ctx_len", cfg.ctx_len)
+    w.field_str("kv_mode", kv_mode_name(cfg.kv_mode))
+    w.field_str("default_effort", cfg.default_effort)
+    w.field_u64("idle_timeout_s", cfg.idle_timeout_s)
+    w.field_bool("speculative", cfg.speculative)
+    w.field_u64("requests", stats.requests)
+    w.field_u64("prefix_hits", stats.prefix_hits)
+    w.field_u64("prefix_tokens_saved", stats.prefix_tokens_saved)
+    w.field_u64("tokens_generated", stats.tokens_generated)
+    w.field_u64("spec_drafted", stats.spec_drafted)
+    w.field_u64("spec_accepted", stats.spec_accepted)
+    w.field_u64("phys_mb", phys_mb)
+    w.field_u64("avail_mb", avail_mb)
+    w.field_u64("rec_max_mb", rec_mb)
+    w.field_u64("vm_pressure", pressure.to_u64())
+    w.field_u64("metal_live_bufs", live_bufs)
+    w.field_u64("metal_arena_chunks", arena_chunks)
+    if rt_opt is .Some(rt) {
+        let st = rt.ec.stats()
+        let tot = st.hits + st.misses
+        let hit_pct = if tot > 0 { (st.hits * 100) / tot } else { 0 }
+        w.field_u64("cache_hit_pct", hit_pct)
+        w.field_u64("cache_resident_mb", st.resident_bytes / (1024 * 1024))
+        w.field_u64("cache_min_slab_bytes", rt.ec.min_slab_bytes)
+        w.field_u64("cache_max_bytes", st.max_bytes)
+        w.field_u64("cache_resident_bytes", st.resident_bytes)
+        w.field_u64("cache_max_mb", st.max_bytes / (1024 * 1024))
+        w.field_u64("prefix_cache_slots", rt.prefix_cache.entries.len())
+    }
+    w.end_object()
+    w.finish()
+}
+
+struct CompletionMeta {
+    req_id: str
+    model_id: str
+    finish_reason: str
+    prompt_tokens: u64
+    prefix_matched_tokens: u64
+    completion_tokens: u64
+    prefill_ms: u64
+    gen_ms: u64
+    prefix_cached: bool
+    spec_accepted: u64
+    spec_drafted: u64
+}
+
+fn build_chat_completion_json(content: str, reasoning: str, meta: CompletionMeta) -> str {
+    let tok_s = if meta.gen_ms > 0 {
+        (meta.completion_tokens.to_f64() * 1000.0) / meta.gen_ms.to_f64()
+    } else {
+        0.0
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", meta.req_id)
+    w.field_str("object", "chat.completion")
+    w.field_str("model", meta.model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content)
+    if reasoning.len() > 0 {
+        w.field_str("reasoning_content", reasoning)
+    }
+    w.end_object()
+    w.field_str("finish_reason", meta.finish_reason)
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", meta.prompt_tokens)
+    w.field_u64("completion_tokens", meta.completion_tokens)
+    w.field_u64("total_tokens", meta.prompt_tokens + meta.completion_tokens)
+    w.end_object()
+    w.key("timings")
+    w.begin_object()
+    w.field_u64("prefill_ms", meta.prefill_ms)
+    w.field_u64("gen_ms", meta.gen_ms)
+    w.field_f64("tok_per_s", tok_s)
+    w.field_bool("prefix_cached", meta.prefix_cached)
+    w.field_u64("prefix_matched_tokens", meta.prefix_matched_tokens)
+    w.field_u64("spec_accepted", meta.spec_accepted)
+    w.field_u64("spec_drafted", meta.spec_drafted)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+struct SseChunk {
+    req_id: str
+    model_id: str
+    delta_role: str
+    delta_content: str
+    delta_reasoning: str
+    finish_reason: str
+}
+
+fn build_sse_chunk_json(c: SseChunk) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", c.req_id)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_str("model", c.model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("delta")
+    w.begin_object()
+    if c.delta_role.len() > 0 {
+        w.field_str("role", c.delta_role)
+    }
+    if c.delta_content.len() > 0 {
+        w.field_str("content", c.delta_content)
+    }
+    if c.delta_reasoning.len() > 0 {
+        w.field_str("reasoning_content", c.delta_reasoning)
+    }
+    w.end_object()
+    if c.finish_reason.len() > 0 {
+        w.field_str("finish_reason", c.finish_reason)
+    } else {
+        w.field_null("finish_reason")
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn http_write_str(client_fd: i32, s: str) -> bool needs { MetalHost } {
+    MetalHost.http_write_all(client_fd, std.bytes.of_str(s)) == 1
+}
+
+fn http_send_json(client_fd: i32, status: str, json_body: str) needs { MetalHost } {
+    let resp = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n${json_body}"
+    let _ = http_write_str(client_fd, resp)
+}
+
+fn http_send_cors_preflight(client_fd: i32) needs { MetalHost } {
+    let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n"
+    let _ = http_write_str(client_fd, resp)
+}
+
+fn http_send_sse_headers(client_fd: i32) -> bool needs { MetalHost } {
+    let hdrs = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+    http_write_str(client_fd, hdrs)
+}
+
+fn http_send_sse_data(client_fd: i32, payload: str) -> bool needs { MetalHost } {
+    http_write_str(client_fd, "data: ${payload}\n\n")
+}
+

@@ -1,0 +1,281 @@
+namespace inkling
+
+/// Compact snapshot of one layer slot's active prefix KV bytes.
+pub struct LayerKvSnap {
+    pub is_swa: bool
+    pub len: u64
+    pub ring_k: Vec<u8>
+    pub ring_v: Vec<u8>
+    pub pages: Vec<KvPage>
+}
+
+/// Exact KV + short-conv prefix snapshot for zero-recompute system-prompt reuse across daemon requests.
+pub struct KvPrefixSnapshot {
+    pub token_ids: Vec<u64>
+    pub slots: Vec<LayerKvSnap>
+    pub conv_state: Vec<f32>
+}
+
+pub fn kv_prefix_snapshot_empty() -> KvPrefixSnapshot {
+    KvPrefixSnapshot { token_ids: [], slots: [], conv_state: [] }
+}
+
+pub fn u64_slices_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Snapshot only the populated prefix bytes of `cache` plus its exact `conv_state`.
+pub fn KvCache.snapshot_prefix(cache: KvCache, prefix_ids: [u64]) -> KvPrefixSnapshot {
+    let ids: Vec<u64> = Vec.with_capacity<u64>(prefix_ids.len())
+    for i in 0..prefix_ids.len() {
+        ids.push(prefix_ids[i])
+    }
+    let snaps: Vec<LayerKvSnap> = Vec.with_capacity<LayerKvSnap>(cache.n_slots)
+    for il in 0..cache.n_slots {
+        let s = cache.slots[il]
+        if s.is_swa {
+            let keep_toks = if s.len < s.cap_tokens { s.len } else { s.cap_tokens }
+            let keep_bytes = keep_toks * s.row_bytes
+            let rk = if keep_bytes > 0 { s.ring_k.slice(0, keep_bytes) } else { [] }
+            let rv = if keep_bytes > 0 { s.ring_v.slice(0, keep_bytes) } else { [] }
+            snaps.push(LayerKvSnap {
+                is_swa: true,
+                len: s.len,
+                ring_k: move rk,
+                ring_v: move rv,
+                pages: [],
+            })
+        } else {
+            let active_pages = if s.len == 0 { 0 } else { (s.len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS }
+            let n_copy = if active_pages < s.pages.len() { active_pages } else { s.pages.len() }
+            let ps: Vec<KvPage> = Vec.with_capacity<KvPage>(n_copy)
+            for p in 0..n_copy {
+                ps.push(KvPage {
+                    k_data: s.pages[p].k_data.clone(),
+                    v_data: s.pages[p].v_data.clone(),
+                })
+            }
+            snaps.push(LayerKvSnap {
+                is_swa: false,
+                len: s.len,
+                ring_k: [],
+                ring_v: [],
+                pages: move ps,
+            })
+        }
+    }
+    KvPrefixSnapshot {
+        token_ids: move ids,
+        slots: move snaps,
+        conv_state: cache.conv_state.clone(),
+    }
+}
+
+/// Restore a previously captured prefix snapshot into `cache` in-place (bit-exact).
+pub fn KvCache.restore_prefix(mut cache: KvCache, snap: KvPrefixSnapshot) -> bool {
+    if snap.slots.len() != cache.n_slots || snap.conv_state.len() != cache.conv_state.len() {
+        return false
+    }
+    for il in 0..cache.n_slots {
+        let sn = snap.slots[il]
+        cache.slots[il].len = sn.len
+        if sn.is_swa {
+            let n = sn.ring_k.len()
+            for i in 0..n {
+                cache.slots[il].ring_k[i] = sn.ring_k[i]
+                cache.slots[il].ring_v[i] = sn.ring_v[i]
+            }
+        } else {
+            let page_bytes = KV_PAGE_TOKENS * cache.row_bytes
+            while cache.slots[il].pages.len() < sn.pages.len() {
+                cache.slots[il].pages.push(KvPage {
+                    k_data: make_zero_bytes(page_bytes),
+                    v_data: make_zero_bytes(page_bytes),
+                })
+            }
+            for p in 0..sn.pages.len() {
+                let n = sn.pages[p].k_data.len()
+                for i in 0..n {
+                    cache.slots[il].pages[p].k_data[i] = sn.pages[p].k_data[i]
+                    cache.slots[il].pages[p].v_data[i] = sn.pages[p].v_data[i]
+                }
+            }
+        }
+    }
+    for i in 0..snap.conv_state.len() {
+        cache.conv_state[i] = snap.conv_state[i]
+    }
+    true
+}
+
+/// True iff `prefix` is a non-empty strict prefix of `full` (`0 < prefix.len() < full.len()`).
+pub fn u64_is_strict_prefix(prefix: [u64], full: [u64]) -> bool {
+    if prefix.len() == 0 || prefix.len() >= full.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Multi-slot Longest-Common-Prefix (LCP) KV + short-conv cache.
+/// Slot 0 holds the system-prompt prefix (pinned across batches); remaining slots
+/// cache recent multi-turn conversation / shared-file prefixes via FIFO rotation.
+pub struct PrefixCache {
+    pub entries: Vec<KvPrefixSnapshot>
+    pub max_entries: u64
+    pub next_evict_slot: u64
+}
+
+pub fn prefix_cache_new(max_entries: u64) -> PrefixCache {
+    let cap = if max_entries < 2 { 2 } else { max_entries }
+    PrefixCache {
+        entries: [],
+        max_entries: cap,
+        next_evict_slot: 1,
+    }
+}
+
+/// Find the entry index whose `token_ids` is the longest strict prefix of `full_ids`.
+pub fn PrefixCache.find_longest_prefix(pc: PrefixCache, full_ids: [u64]) -> Option<u64> {
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    let found = false
+    for i in 0..pc.entries.len() {
+        let tids = pc.entries[i].token_ids
+        if tids.len() > best_len && u64_is_strict_prefix(tids, full_ids) {
+            best_idx = i
+            best_len = tids.len()
+            found = true
+        }
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+/// Store a prefix snapshot. `is_system_prefix = true` pins it into slot 0;
+/// conversation/full-prompt snapshots rotate through slots `1..max_entries`.
+pub fn PrefixCache.put(mut pc: PrefixCache, move snap: KvPrefixSnapshot, is_system_prefix: bool) {
+    if snap.token_ids.len() == 0 {
+        return
+    }
+    // Replace existing identical prefix in place
+    for i in 0..pc.entries.len() {
+        if u64_slices_eq(pc.entries[i].token_ids, snap.token_ids) {
+            pc.entries[i] = move snap
+            return
+        }
+    }
+    if is_system_prefix {
+        if pc.entries.len() == 0 {
+            pc.entries.push(move snap)
+        } else {
+            pc.entries[0] = move snap
+        }
+        return
+    }
+    if pc.entries.len() == 0 {
+        // Reserve slot 0 for system prefix if first insert is a conversation snapshot
+        pc.entries.push(kv_prefix_snapshot_empty())
+    }
+    if pc.entries.len() < pc.max_entries {
+        pc.entries.push(move snap)
+    } else {
+        let slot = if pc.next_evict_slot >= 1 && pc.next_evict_slot < pc.entries.len() {
+            pc.next_evict_slot
+        } else {
+            1
+        }
+        pc.entries[slot] = move snap
+        pc.next_evict_slot = if slot + 1 < pc.entries.len() { slot + 1 } else { 1 }
+    }
+}
+
+/// Lightweight SWA ring-row backup for lossless speculative-decoding rollback
+/// when `pos + m > sliding_window` (zero overhead when `pos + m <= sliding_window`).
+pub struct SwaRingBackup {
+    pub slot_idx: u64
+    pub start_pos: u64
+    pub n_rows: u64
+    pub row_bytes: u64
+    pub saved_k: Vec<u8>
+    pub saved_v: Vec<u8>
+}
+
+pub struct KvRollbackPoint {
+    pub start_pos: u64
+    pub n_tokens: u64
+    pub swa_backups: Vec<SwaRingBackup>
+}
+
+/// Save any SWA ring rows that writing `[start_pos .. start_pos + n_tokens)` would overwrite.
+pub fn KvCache.save_rollback(cache: KvCache, start_pos: u64, n_tokens: u64) -> KvRollbackPoint {
+    let backups: Vec<SwaRingBackup> = []
+    let rb = cache.row_bytes
+    for il in 0..cache.n_slots {
+        let s = cache.slots[il]
+        if s.is_swa && s.cap_tokens > 0 && start_pos + n_tokens > s.cap_tokens {
+            let sk = make_zero_bytes(n_tokens * rb)
+            let sv = make_zero_bytes(n_tokens * rb)
+            for j in 0..n_tokens {
+                let r_off = ((start_pos + j) % s.cap_tokens) * rb
+                let d_off = j * rb
+                for b in 0..rb {
+                    sk[d_off + b] = s.ring_k[r_off + b]
+                    sv[d_off + b] = s.ring_v[r_off + b]
+                }
+            }
+            backups.push(SwaRingBackup {
+                slot_idx: il,
+                start_pos: start_pos,
+                n_rows: n_tokens,
+                row_bytes: rb,
+                saved_k: move sk,
+                saved_v: move sv,
+            })
+        }
+    }
+    KvRollbackPoint { start_pos: start_pos, n_tokens: n_tokens, swa_backups: move backups }
+}
+
+/// Roll back KV lengths and restore any overwritten SWA ring rows for rejected draft positions
+/// `[keep_count .. n_tokens)` (`0 < keep_count <= n_tokens`), plus restore `conv_state`.
+pub fn KvCache.rollback_to(
+    mut cache: KvCache,
+    rb: KvRollbackPoint,
+    keep_count: u64,
+    conv_snap_slice: [f32],
+) {
+    let new_len = rb.start_pos + keep_count
+    for il in 0..cache.n_slots {
+        cache.slots[il].len = new_len
+    }
+    for bi in 0..rb.swa_backups.len() {
+        let bk = rb.swa_backups[bi]
+        let il = bk.slot_idx
+        let cap = cache.slots[il].cap_tokens
+        let row_b = bk.row_bytes
+        for j in keep_count..bk.n_rows {
+            let r_off = ((bk.start_pos + j) % cap) * row_b
+            let s_off = j * row_b
+            for b in 0..row_b {
+                cache.slots[il].ring_k[r_off + b] = bk.saved_k[s_off + b]
+                cache.slots[il].ring_v[r_off + b] = bk.saved_v[s_off + b]
+            }
+        }
+    }
+    let n_c = cache.conv_state.len()
+    for i in 0..n_c {
+        cache.conv_state[i] = conv_snap_slice[i]
+    }
+}

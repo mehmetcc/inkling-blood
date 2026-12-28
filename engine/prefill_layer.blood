@@ -1,0 +1,615 @@
+namespace inkling
+
+/// Dispatch a multi-token batched matrix multiply `[M, n_cols] @ W^T -> [M, n_rows]`
+/// via Metal GEMM (single GPU dispatch across all M tokens!) with per-token fallback.
+fn dispatch_qmat_batch(
+    backend: BackendKind,
+    m: QuantMatrix,
+    n_tok: u64,
+    x_batch: [f32],
+    mut out_batch: [f32],
+) needs { MetalHost } {
+    let ok = backend == BackendKind.Metal
+        && m.mtl_handle != 0
+        && metal_matmul_handle(m.ty, m.mtl_handle, m.n_rows, m.n_cols, n_tok, x_batch, mut out_batch)
+    if !ok {
+        for t in 0..n_tok {
+            let x_off = t * m.n_cols
+            let o_off = t * m.n_rows
+            dispatch_matvec_h(
+                backend,
+                m.ty,
+                m.mtl_handle,
+                m.data,
+                0,
+                m.n_rows,
+                m.n_cols,
+                x_batch[x_off..(x_off + m.n_cols)],
+                mut out_batch[o_off..(o_off + m.n_rows)],
+            )
+        }
+    }
+    if m.scale != 1.0 {
+        let sc = m.scale
+        let tot = n_tok * m.n_rows
+        for i in 0..tot {
+            out_batch[i] = out_batch[i] * sc
+        }
+    }
+}
+
+/// Reusable multi-token prefill buffers for chunk size `B` (e.g. 16 or 32).
+struct PrefillScratch {
+    cur: Vec<f32>
+    inp_sa: Vec<f32>
+    ffn_inp: Vec<f32>
+    q_inp: Vec<f32>
+    k_inp: Vec<f32>
+    v_inp: Vec<f32>
+    q_vec: Vec<f32>
+    k_raw: Vec<f32>
+    v_raw: Vec<f32>
+    r_vec: Vec<f32>
+    sinks: Vec<f32>
+    gate_vec: Vec<f32>
+    k_taps: Vec<f32>
+    v_taps: Vec<f32>
+    attn_out: Vec<f32>
+    o_proj: Vec<f32>
+    ffn_normed: Vec<f32>
+    moe_accum: Vec<f32>
+    blocks: Vec<f32>
+    prelude_cur: Vec<f32>
+    prelude_blocks: Vec<f32>
+    prev_bank: Vec<f32>
+    prev_out: Vec<f32>
+    msg_out: Vec<f32>
+    all_sel_ids: Vec<u64>
+    all_sel_w: Vec<f32>
+    exp_counts: Vec<u64>
+    exp_x: Vec<f32>
+    exp_gu: Vec<f32>
+    exp_act: Vec<f32>
+    exp_dn: Vec<f32>
+    exp_tok: Vec<u64>
+    exp_wt: Vec<f32>
+    packed_x: Vec<f32>
+    packed_out: Vec<f32>
+    packed_tok: Vec<u64>
+    packed_wt: Vec<f32>
+}
+
+fn prefill_max_blocks(cfg: InklingConfig) -> u64 {
+    let step = if cfg.attn_res_block_size > 0 { cfg.attn_res_block_size } else { 1 }
+    (cfg.n_phys + step - 1) / step + 4
+}
+
+fn prefill_scratch_new(cfg: InklingConfig, b: u64) -> PrefillScratch {
+    let d = cfg.n_embd
+    let n_q = cfg.n_embd_q()
+    let n_kv = cfg.n_embd_k_gqa()
+    let max_blocks = prefill_max_blocks(cfg)
+    let max_taps = cfg.n_head_kv * cfg.n_shortconv_l_cache
+    PrefillScratch {
+        cur: zeros_f32(b * d),
+        inp_sa: zeros_f32(b * d),
+        ffn_inp: zeros_f32(b * d),
+        q_inp: zeros_f32(b * d),
+        k_inp: zeros_f32(b * d),
+        v_inp: zeros_f32(b * d),
+        q_vec: zeros_f32(b * n_q),
+        k_raw: zeros_f32(b * n_kv),
+        v_raw: zeros_f32(b * n_kv),
+        r_vec: zeros_f32(b * cfg.n_relative * cfg.n_head),
+        sinks: zeros_f32(b * cfg.n_head),
+        gate_vec: zeros_f32(b * n_q),
+        k_taps: zeros_f32(b * max_taps),
+        v_taps: zeros_f32(b * max_taps),
+        attn_out: zeros_f32(b * n_q),
+        o_proj: zeros_f32(b * d),
+        ffn_normed: zeros_f32(b * d),
+        moe_accum: zeros_f32(b * d),
+        blocks: zeros_f32(b * max_blocks * d),
+        prelude_cur: zeros_f32(b * d),
+        prelude_blocks: zeros_f32(b * max_blocks * d),
+        prev_bank: zeros_f32(b * max_blocks * d),
+        prev_out: zeros_f32(b * d),
+        msg_out: zeros_f32(b * d * 4),
+        all_sel_ids: make_zero_u64s(b * cfg.n_expert_used),
+        all_sel_w: zeros_f32(b * cfg.n_expert_used),
+        exp_counts: make_zero_u64s(cfg.n_experts),
+        exp_x: zeros_f32(b * d),
+        exp_gu: zeros_f32(b * cfg.n_ff_exp * 2),
+        exp_act: zeros_f32(b * cfg.n_ff_exp),
+        exp_dn: zeros_f32(b * d),
+        exp_tok: make_zero_u64s(b),
+        exp_wt: zeros_f32(b),
+        packed_x: zeros_f32(b * cfg.n_expert_used * d),
+        packed_out: zeros_f32(b * cfg.n_expert_used * d),
+        packed_tok: make_zero_u64s(b * cfg.n_expert_used),
+        packed_wt: zeros_f32(b * cfg.n_expert_used),
+    }
+}
+
+/// Run one logical layer across `m` prompt tokens simultaneously using batched Metal GEMM
+/// for attention projections + `wo` and **grouped-by-expert** batched GEMM for MoE
+/// (each cold expert is read from SSD at most ONCE across all `m` tokens in the batch!).
+fn run_layer_batch(
+    model: InklingModel,
+    il: u64,
+    ip: u64,
+    pos0: u64,
+    m: u64,
+    n_blocks: u64,
+    has_messages: bool,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+    mut ps: PrefillScratch,
+    mut conv_snaps: [f32],
+) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let cfg = model.cfg
+    let d = cfg.n_embd
+    let n_head = cfg.n_head
+    let n_head_kv = cfg.n_head_kv
+    let hd = cfg.head_dim
+    let n_q = cfg.n_embd_q()
+    let n_kv = cfg.n_embd_k_gqa()
+    let n_rel = cfg.n_relative
+    let n_conv = cfg.n_shortconv_l_cache
+    let eps = cfg.rms_norm_eps
+    let n_ff = cfg.n_ff_exp
+    let max_blocks = prefill_max_blocks(cfg)
+    let blk_stride = max_blocks * d
+    let backend = model.backend
+    let use_accel = backend == BackendKind.Metal
+    let l = model.layers[ip]
+    let is_swa = l.is_swa
+
+    // 1) Per-token AttnRes mix + loop controller + input RMSNorm
+    copy_f32(ps.cur[0..(m * d)], mut ps.inp_sa[0..(m * d)])
+    for t in 0..m {
+        let to = t * d
+        let bo = t * blk_stride
+        let mo = t * d * 4
+        if l.has_attn_res_query {
+            let n_queries: u64 = if is_swa { 1 } else { 3 }
+            if use_accel {
+                MetalHost.accel_attn_res_mix(ps.blocks[bo..(bo + n_blocks * d)], ps.cur[to..(to + d)], l.attn_res_query, mut sc.mix_out, n_blocks, d, n_queries, eps)
+            } else {
+                attn_res_mix(ps.blocks[bo..(bo + n_blocks * d)], n_blocks, ps.cur[to..(to + d)], d, l.attn_res_query, n_queries, eps, mut sc.norm_scratch, mut sc.score_scratch, mut sc.mix_out)
+            }
+            copy_f32(sc.mix_out[0..d], mut ps.q_inp[to..(to + d)])
+            if is_swa {
+                copy_f32(ps.q_inp[to..(to + d)], mut ps.k_inp[to..(to + d)])
+                copy_f32(ps.q_inp[to..(to + d)], mut ps.v_inp[to..(to + d)])
+            } else {
+                copy_f32(sc.mix_out[d..(2 * d)], mut ps.k_inp[to..(to + d)])
+                copy_f32(sc.mix_out[(2 * d)..(3 * d)], mut ps.v_inp[to..(to + d)])
+            }
+        } else {
+            copy_f32(ps.cur[to..(to + d)], mut ps.q_inp[to..(to + d)])
+            copy_f32(ps.cur[to..(to + d)], mut ps.k_inp[to..(to + d)])
+            copy_f32(ps.cur[to..(to + d)], mut ps.v_inp[to..(to + d)])
+        }
+
+        if has_messages && l.loop_w.present {
+            let rank = cfg.loop_cfg.gate_rank
+            let c0 = l.loop_w.ctrls[0]
+            if use_accel {
+                MetalHost.accel_loop_control(ps.q_inp[to..(to + d)], ps.msg_out[mo..(mo + d)], c0.down, c0.gain, c0.forget, mut sc.ctrl_tmp, d, rank, eps)
+            } else {
+                loop_control(ps.q_inp[to..(to + d)], ps.msg_out[mo..(mo + d)], d, rank, eps, c0.down, c0.gain, c0.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+            }
+            copy_f32(sc.ctrl_tmp, mut ps.q_inp[to..(to + d)])
+            let c1 = l.loop_w.ctrls[1]
+            if use_accel {
+                MetalHost.accel_loop_control(ps.k_inp[to..(to + d)], ps.msg_out[(mo + d)..(mo + 2 * d)], c1.down, c1.gain, c1.forget, mut sc.ctrl_tmp, d, rank, eps)
+            } else {
+                loop_control(ps.k_inp[to..(to + d)], ps.msg_out[(mo + d)..(mo + 2 * d)], d, rank, eps, c1.down, c1.gain, c1.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+            }
+            copy_f32(sc.ctrl_tmp, mut ps.k_inp[to..(to + d)])
+            let c2 = l.loop_w.ctrls[2]
+            if use_accel {
+                MetalHost.accel_loop_control(ps.v_inp[to..(to + d)], ps.msg_out[(mo + 2 * d)..(mo + 3 * d)], c2.down, c2.gain, c2.forget, mut sc.ctrl_tmp, d, rank, eps)
+            } else {
+                loop_control(ps.v_inp[to..(to + d)], ps.msg_out[(mo + 2 * d)..(mo + 3 * d)], d, rank, eps, c2.down, c2.gain, c2.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+            }
+            copy_f32(sc.ctrl_tmp, mut ps.v_inp[to..(to + d)])
+        }
+
+        if is_swa {
+            if use_accel {
+                MetalHost.accel_rms_norm(ps.q_inp[to..(to + d)], l.attn_norm, mut sc.ctrl_tmp, eps)
+            } else {
+                rms_norm(ps.q_inp[to..(to + d)], l.attn_norm, eps, mut sc.ctrl_tmp)
+            }
+            copy_f32(sc.ctrl_tmp, mut ps.q_inp[to..(to + d)])
+            if has_messages {
+                if use_accel {
+                    MetalHost.accel_rms_norm(ps.k_inp[to..(to + d)], l.attn_norm, mut sc.ctrl_tmp, eps)
+                    copy_f32(sc.ctrl_tmp, mut ps.k_inp[to..(to + d)])
+                    MetalHost.accel_rms_norm(ps.v_inp[to..(to + d)], l.attn_norm, mut sc.ctrl_tmp, eps)
+                    copy_f32(sc.ctrl_tmp, mut ps.v_inp[to..(to + d)])
+                } else {
+                    rms_norm(ps.k_inp[to..(to + d)], l.attn_norm, eps, mut sc.ctrl_tmp)
+                    copy_f32(sc.ctrl_tmp, mut ps.k_inp[to..(to + d)])
+                    rms_norm(ps.v_inp[to..(to + d)], l.attn_norm, eps, mut sc.ctrl_tmp)
+                    copy_f32(sc.ctrl_tmp, mut ps.v_inp[to..(to + d)])
+                }
+            } else {
+                copy_f32(ps.q_inp[to..(to + d)], mut ps.k_inp[to..(to + d)])
+                copy_f32(ps.q_inp[to..(to + d)], mut ps.v_inp[to..(to + d)])
+            }
+        } else {
+            if use_accel {
+                MetalHost.accel_rms_norm(ps.q_inp[to..(to + d)], l.attn_q_inp_norm, mut sc.ctrl_tmp, eps)
+                copy_f32(sc.ctrl_tmp, mut ps.q_inp[to..(to + d)])
+                MetalHost.accel_rms_norm(ps.k_inp[to..(to + d)], l.attn_k_inp_norm, mut sc.ctrl_tmp, eps)
+                copy_f32(sc.ctrl_tmp, mut ps.k_inp[to..(to + d)])
+                MetalHost.accel_rms_norm(ps.v_inp[to..(to + d)], l.attn_v_inp_norm, mut sc.ctrl_tmp, eps)
+                copy_f32(sc.ctrl_tmp, mut ps.v_inp[to..(to + d)])
+            } else {
+                rms_norm(ps.q_inp[to..(to + d)], l.attn_q_inp_norm, eps, mut sc.ctrl_tmp)
+                copy_f32(sc.ctrl_tmp, mut ps.q_inp[to..(to + d)])
+                rms_norm(ps.k_inp[to..(to + d)], l.attn_k_inp_norm, eps, mut sc.ctrl_tmp)
+                copy_f32(sc.ctrl_tmp, mut ps.k_inp[to..(to + d)])
+                rms_norm(ps.v_inp[to..(to + d)], l.attn_v_inp_norm, eps, mut sc.ctrl_tmp)
+                copy_f32(sc.ctrl_tmp, mut ps.v_inp[to..(to + d)])
+            }
+        }
+    }
+
+    // 2) Batched Metal GEMM for Q, K, V, R, sinks, gate (and dynamic conv taps on full-attn)
+    dispatch_qmat_batch(backend, l.wq, m, ps.q_inp, mut ps.q_vec)
+    dispatch_qmat_batch(backend, l.wk, m, ps.k_inp, mut ps.k_raw)
+    dispatch_qmat_batch(backend, l.wv, m, ps.v_inp, mut ps.v_raw)
+    dispatch_qmat_batch(backend, l.attn_rel, m, ps.q_inp, mut ps.r_vec)
+    dispatch_qmat_batch(backend, l.attn_sink_proj, m, ps.q_inp, mut ps.sinks)
+    dispatch_qmat_batch(backend, l.wqkv_gate, m, ps.q_inp, mut ps.gate_vec)
+    let n_taps = n_conv * n_head_kv
+    if !is_swa {
+        dispatch_qmat_batch(backend, l.attn_k_conv_proj, m, ps.k_inp, mut ps.k_taps)
+        dispatch_qmat_batch(backend, l.attn_v_conv_proj, m, ps.v_inp, mut ps.v_taps)
+    }
+
+    // 3) Causal short-conv + clipping + KV append + GQA rel-pos attention in token order
+    let n_r = n_rel * n_head
+    let gqa_ratio = n_head / n_head_kv
+    let n_extent: u64 = if is_swa { cfg.sliding_window } else { cfg.n_relative_extent }
+    let k_hist_off = kv.conv_offset(il, 0)
+    let v_hist_off = kv.conv_offset(il, n_kv)
+    let conv_len_all = kv.conv_state.len()
+    let record_conv = conv_snaps.len() >= m * conv_len_all
+    let past_len = n_conv - 1
+    let kv_conv_span = 2 * n_kv * past_len
+    let d_conv_span = d * past_len
+    let empty_f32: [f32; 0] = []
+
+    for t in 0..m {
+        let pos = pos0 + t
+        let tau = log_scale_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
+        let qo = t * n_q
+        let kvo = t * n_kv
+        let ro = t * n_r
+        let so = t * n_head
+
+        if is_swa {
+            if use_accel {
+                MetalHost.accel_short_conv(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, mut kv.conv_state, k_hist_off, empty_f32, n_conv, 0, mut sc.k_conv)
+                MetalHost.accel_short_conv(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, mut kv.conv_state, v_hist_off, empty_f32, n_conv, 0, mut sc.v_conv)
+            } else {
+                causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
+                causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+            }
+        } else {
+            let tap_o = t * n_taps
+            if use_accel {
+                MetalHost.accel_short_conv(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, mut kv.conv_state, k_hist_off, ps.k_taps[tap_o..(tap_o + n_taps)], n_conv, n_head_kv, mut sc.k_conv)
+                MetalHost.accel_short_conv(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, mut kv.conv_state, v_hist_off, ps.v_taps[tap_o..(tap_o + n_taps)], n_conv, n_head_kv, mut sc.v_conv)
+            } else {
+                causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(ps.k_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.k_conv)
+                causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(ps.v_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.v_conv)
+            }
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + k_hist_off
+            copy_f32(kv.conv_state[k_hist_off..(k_hist_off + kv_conv_span)], mut conv_snaps[dst_off..(dst_off + kv_conv_span)])
+        }
+
+        for h in 0..n_head {
+            let q_off = qo + h * hd
+            l2_clip_head(mut ps.q_vec[q_off..(q_off + hd)], .Some(l.attn_q_clip[(h * hd)..((h + 1) * hd)]), cfg.qk_clip)
+            let r_off = ro + h * n_rel
+            l2_clip_head(mut ps.r_vec[r_off..(r_off + n_rel)], .Some(l.attn_rel_clip[(h * n_rel)..((h + 1) * n_rel)]), cfg.rel_clip)
+            if !is_swa {
+                for j in 0..hd { ps.q_vec[q_off + j] = ps.q_vec[q_off + j] * tau }
+                for j in 0..n_rel { ps.r_vec[r_off + j] = ps.r_vec[r_off + j] * tau }
+            }
+        }
+        for kh in 0..n_head_kv {
+            let kv_off = kh * hd
+            l2_clip_head(mut sc.k_conv[kv_off..(kv_off + hd)], .None, cfg.qk_clip)
+            rms_norm_no_gamma(sc.v_conv[kv_off..(kv_off + hd)], eps, mut sc.kv_v_row[kv_off..(kv_off + hd)])
+        }
+        copy_f32(sc.kv_v_row, mut sc.v_conv)
+        kv.append_kv(il, pos, sc.k_conv, sc.v_conv)
+
+        let k_start = kv.window_start(il, pos)
+        let k_end = pos + 1
+        for kh in 0..n_head_kv {
+            if use_accel {
+                kv.read_head_window_accel(il, kh, k_start, k_end, mut sc.kv_k_win, mut sc.kv_v_win)
+            } else {
+                kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+            }
+            for g in 0..gqa_ratio {
+                let h = kh * gqa_ratio + g
+                let q_off = qo + h * hd
+                let r_off = ro + h * n_rel
+                if use_accel {
+                    MetalHost.accel_rel_pos_attn(
+                        ps.q_vec[q_off..(q_off + hd)],
+                        ps.r_vec[r_off..(r_off + n_rel)],
+                        l.attn_rel_bias,
+                        sc.kv_k_win,
+                        sc.kv_v_win,
+                        mut ps.attn_out[q_off..(q_off + hd)],
+                        n_rel,
+                        n_extent,
+                        ps.sinks[so + h],
+                        hd,
+                        pos,
+                        k_start,
+                        k_end,
+                    )
+                } else {
+                    rel_pos_attn_head(
+                        ps.q_vec[q_off..(q_off + hd)],
+                        ps.r_vec[r_off..(r_off + n_rel)],
+                        l.attn_rel_bias,
+                        n_rel,
+                        n_extent,
+                        ps.sinks[so + h],
+                        hd,
+                        pos,
+                        k_start,
+                        k_end,
+                        sc.kv_k_win,
+                        sc.kv_v_win,
+                        mut sc.attn_scores,
+                        mut ps.attn_out[q_off..(q_off + hd)],
+                    )
+                }
+            }
+        }
+        for i in 0..n_q {
+            ps.attn_out[qo + i] = ps.attn_out[qo + i] * sigmoid_f32(ps.gate_vec[qo + i])
+        }
+    }
+
+    // 4) Batched `wo` Metal GEMM across all `m` tokens
+    dispatch_qmat_batch(backend, l.wo, m, ps.attn_out, mut ps.o_proj)
+
+    // 5) Post-attn conv + AttnRes boundary + FFN input mix + loop ctrl + RMSNorm + Router
+    let ap_off = kv.conv_offset(il, 2 * n_kv)
+    let next_n_blocks = if (ip % cfg.attn_res_block_size) == 0 { n_blocks + 1 } else { n_blocks }
+    let top_k = cfg.n_expert_used
+    for e in 0..cfg.n_experts { ps.exp_counts[e] = 0 }
+
+    for t in 0..m {
+        let to = t * d
+        let bo = t * blk_stride
+        let mo = t * d * 4
+        if use_accel {
+            MetalHost.accel_short_conv(ps.o_proj[to..(to + d)], l.attn_post_conv, mut kv.conv_state, ap_off, empty_f32, n_conv, 0, mut sc.attn_post)
+        } else {
+            causal_short_conv_step(ps.o_proj[to..(to + d)], l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + ap_off
+            copy_f32(kv.conv_state[ap_off..(ap_off + d_conv_span)], mut conv_snaps[dst_off..(dst_off + d_conv_span)])
+        }
+        if (ip % cfg.attn_res_block_size) == 0 {
+            let b_off = bo + n_blocks * d
+            copy_f32(ps.inp_sa[to..(to + d)], mut ps.blocks[b_off..(b_off + d)])
+            copy_f32(sc.attn_post, mut ps.ffn_inp[to..(to + d)])
+        } else {
+            for i in 0..d {
+                ps.ffn_inp[to + i] = ps.inp_sa[to + i] + sc.attn_post[i]
+            }
+        }
+        if use_accel {
+            MetalHost.accel_attn_res_mix(ps.blocks[bo..(bo + next_n_blocks * d)], ps.ffn_inp[to..(to + d)], l.ffn_res_query, mut sc.mix_out, next_n_blocks, d, 1, eps)
+        } else {
+            attn_res_mix(ps.blocks[bo..(bo + next_n_blocks * d)], next_n_blocks, ps.ffn_inp[to..(to + d)], d, l.ffn_res_query, 1, eps, mut sc.norm_scratch, mut sc.score_scratch, mut sc.mix_out)
+        }
+        copy_f32(sc.mix_out[0..d], mut sc.cur)
+        if has_messages && l.loop_w.present {
+            let c3 = l.loop_w.ctrls[3]
+            if use_accel {
+                MetalHost.accel_loop_control(sc.cur, ps.msg_out[(mo + 3 * d)..(mo + 4 * d)], c3.down, c3.gain, c3.forget, mut sc.ctrl_tmp, d, cfg.loop_cfg.gate_rank, eps)
+            } else {
+                loop_control(sc.cur, ps.msg_out[(mo + 3 * d)..(mo + 4 * d)], d, cfg.loop_cfg.gate_rank, eps, c3.down, c3.gain, c3.forget, mut sc.ctrl_cat, mut sc.ctrl_gate, mut sc.ctrl_tmp)
+            }
+            copy_f32(sc.ctrl_tmp, mut sc.cur)
+        }
+        if use_accel {
+            MetalHost.accel_rms_norm(sc.cur, l.ffn_norm, mut ps.ffn_normed[to..(to + d)], eps)
+            MetalHost.accel_sgemv(l.ffn_gate_inp, ps.ffn_normed[to..(to + d)], mut sc.router_logits, cfg.n_experts, d)
+        } else {
+            rms_norm(sc.cur, l.ffn_norm, eps, mut ps.ffn_normed[to..(to + d)])
+            for e in 0..cfg.n_experts {
+                let r_off = e * d
+                let acc: f32 = 0.0
+                for j in 0..d { acc = std.f32.fma(l.ffn_gate_inp[r_off + j], ps.ffn_normed[to + j], acc) }
+                sc.router_logits[e] = acc
+            }
+        }
+        let bias_opt: Option<[f32]> = if l.has_exp_bias { .Some(l.ffn_exp_probs_b) } else { .None }
+        let so = t * top_k
+        select_top_k_experts_into(
+            sc.router_logits,
+            bias_opt,
+            top_k,
+            cfg.expert_weights_scale,
+            mut sc.router_probs,
+            mut sc.router_scores,
+            mut sc.router_used,
+            mut ps.all_sel_ids[so..(so + top_k)],
+            mut ps.all_sel_w[so..(so + top_k)],
+        )
+        for k in 0..top_k {
+            let eid = ps.all_sel_ids[so + k]
+            ps.exp_counts[eid] = ps.exp_counts[eid] + 1
+        }
+    }
+
+    // 6) GROUPED EXPERT MoE BATCHED PREFILL!
+    // Loads active experts in parallel chunks of up to 16 via `ensure_experts_metal_batch`
+    // and executes all 16 experts' `gate_up -> SiTU -> down` inside ONE Metal command buffer!
+    for i in 0..(m * d) { ps.moe_accum[i] = 0.0 }
+    let desc = model.expert_descs[ip]
+    let active_eids: Vec<u64> = []
+    for eid in 0..cfg.n_experts {
+        if ps.exp_counts[eid] > 0 {
+            active_eids.push(eid)
+        }
+    }
+    let max_chunk: u64 = if backend == BackendKind.Metal && ec.min_slab_bytes > 0 {
+        let fit = ec.max_bytes / ec.min_slab_bytes
+        if fit > 16 { 16 } else { fit }
+    } else {
+        1
+    }
+    let a_idx: u64 = 0
+    while a_idx < active_eids.len() {
+        let rem = active_eids.len() - a_idx
+        let c_len = if rem < max_chunk { rem } else { max_chunk }
+        let fused_ok = false
+        if backend == BackendKind.Metal && c_len >= 1 && max_chunk >= 1 {
+            let c_gu: Vec<u64> = make_zero_u64s(c_len)
+            let c_dn: Vec<u64> = make_zero_u64s(c_len)
+            let c_tc: Vec<u32> = Vec.with_capacity<u32>(c_len)
+            let c_to: Vec<u32> = Vec.with_capacity<u32>(c_len)
+            let c_gs: Vec<f32> = Vec.with_capacity<f32>(c_len)
+            let all_mtl = ec.ensure_experts_metal_batch(fd, ip, active_eids[a_idx..(a_idx + c_len)], mut c_gu, mut c_dn)?
+            if all_mtl {
+                let tot: u64 = 0
+                for ci in 0..c_len {
+                    let eid = active_eids[a_idx + ci]
+                    let gu_sc: f32 = if eid < l.gu_scales.len() { l.gu_scales[eid] } else { 1.0 }
+                    let dn_sc: f32 = if eid < l.dn_scales.len() { l.dn_scales[eid] } else { 1.0 }
+                    c_to.push(tot.to_u32())
+                    c_gs.push(gu_sc)
+                    let cnt: u64 = 0
+                    for t in 0..m {
+                        let so = t * top_k
+                        for k in 0..top_k {
+                            if ps.all_sel_ids[so + k] == eid {
+                                ps.packed_tok[tot] = t
+                                ps.packed_wt[tot] = ps.all_sel_w[so + k] * dn_sc
+                                copy_f32(ps.ffn_normed[(t * d)..((t + 1) * d)], mut ps.packed_x[(tot * d)..((tot + 1) * d)])
+                                tot += 1
+                                cnt += 1
+                            }
+                        }
+                    }
+                    c_tc.push(cnt.to_u32())
+                }
+                if tot > 0 && metal_moe_prefill_batch(
+                    desc.gate_up_ty,
+                    desc.down_ty,
+                    c_gu,
+                    c_dn,
+                    c_tc,
+                    c_to,
+                    c_gs,
+                    ps.packed_x[0..(tot * d)],
+                    mut ps.packed_out[0..(tot * d)],
+                    tot,
+                    n_ff,
+                    d,
+                    cfg.situ_beta,
+                    cfg.situ_linear_beta,
+                ) {
+                    for j in 0..tot {
+                        let tok_o = ps.packed_tok[j] * d
+                        let wt = ps.packed_wt[j]
+                        let dn_o = j * d
+                        for u in 0..d {
+                            ps.moe_accum[tok_o + u] = std.f32.fma(wt, ps.packed_out[dn_o + u], ps.moe_accum[tok_o + u])
+                        }
+                    }
+                    fused_ok = true
+                }
+            }
+        }
+        if !fused_ok {
+            for ci in 0..c_len {
+                let eid = active_eids[a_idx + ci]
+                let gu_sc: f32 = if eid < l.gu_scales.len() { l.gu_scales[eid] } else { 1.0 }
+                let dn_sc: f32 = if eid < l.dn_scales.len() { l.dn_scales[eid] } else { 1.0 }
+                let r: u64 = 0
+                for t in 0..m {
+                    let so = t * top_k
+                    for k in 0..top_k {
+                        if ps.all_sel_ids[so + k] == eid {
+                            ps.exp_tok[r] = t
+                            ps.exp_wt[r] = ps.all_sel_w[so + k] * dn_sc
+                            copy_f32(ps.ffn_normed[(t * d)..((t + 1) * d)], mut ps.exp_x[(r * d)..((r + 1) * d)])
+                            r += 1
+                        }
+                    }
+                }
+                let slab_idx = ec.ensure_expert(fd, ip, eid)?
+                let gu_h = ec.slabs[slab_idx].gate_up_mtl
+                let dn_h = ec.slabs[slab_idx].down_mtl
+                let gu_bytes = ec.slabs[slab_idx].gate_up_bytes
+                for j in 0..r {
+                    dispatch_matvec_h(backend, desc.gate_up_ty, gu_h, gu_bytes, 0, 2 * n_ff, d, ps.exp_x[(j * d)..((j + 1) * d)], mut ps.exp_gu[(j * 2 * n_ff)..((j + 1) * 2 * n_ff)])
+                }
+                for j in 0..r {
+                    let gu_o = j * 2 * n_ff
+                    let act_o = j * n_ff
+                    for u in 0..n_ff {
+                        ps.exp_act[act_o + u] = situ_pair(ps.exp_gu[gu_o + u] * gu_sc, ps.exp_gu[gu_o + n_ff + u] * gu_sc, cfg.situ_beta, cfg.situ_linear_beta)
+                    }
+                }
+                let dn_bytes = ec.slabs[slab_idx].down_bytes
+                for j in 0..r {
+                    dispatch_matvec_h(backend, desc.down_ty, dn_h, dn_bytes, 0, d, n_ff, ps.exp_act[(j * n_ff)..((j + 1) * n_ff)], mut ps.exp_dn[(j * d)..((j + 1) * d)])
+                }
+                for j in 0..r {
+                    let tok_o = ps.exp_tok[j] * d
+                    let wt = ps.exp_wt[j]
+                    let dn_o = j * d
+                    for u in 0..d {
+                        ps.moe_accum[tok_o + u] = std.f32.fma(wt, ps.exp_dn[dn_o + u], ps.moe_accum[tok_o + u])
+                    }
+                }
+            }
+        }
+        a_idx += c_len
+    }
+
+    // 7) Post-FFN short-conv + residual add in causal token order
+    let fp_off = kv.conv_offset(il, 2 * n_kv + d)
+    for t in 0..m {
+        let to = t * d
+        if use_accel {
+            MetalHost.accel_short_conv(ps.moe_accum[to..(to + d)], l.ffn_post_conv, mut kv.conv_state, fp_off, empty_f32, n_conv, 0, mut sc.ffn_post)
+        } else {
+            causal_short_conv_step(ps.moe_accum[to..(to + d)], l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + fp_off
+            copy_f32(kv.conv_state[fp_off..(fp_off + d_conv_span)], mut conv_snaps[dst_off..(dst_off + d_conv_span)])
+        }
+        for i in 0..d {
+            ps.cur[to + i] = ps.ffn_inp[to + i] + sc.ffn_post[i]
+        }
+    }
+    next_n_blocks
+}

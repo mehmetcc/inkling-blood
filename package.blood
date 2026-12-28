@@ -49,7 +49,7 @@ Package {
             "inkling_http_close",
         ]
         macos: Link {
-            c_sources: ["csrc/metal_bridge.m", "csrc/pretokenizer.m", "csrc/ops_accel.m", "csrc/http_server.m"]
+            c_sources: ["csrc/metal_gemv.m", "csrc/metal_arena.m", "csrc/metal_moe.m", "csrc/pretokenizer.m", "csrc/ops_accel.m", "csrc/http_server.m"]
             c_flags: ["-fobjc-arc", "-O3", "-DACCELERATE_NEW_LAPACK=1"]
             frameworks: ["Metal", "Foundation", "Accelerate"]
         }

@@ -1,0 +1,150 @@
+namespace inkling
+
+/// One message in an OpenAI-style chat conversation.
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+/// Normalize a human-readable or numeric thinking effort string into Inkling 2's
+/// canonical numeric effort level (`0`, `0.1`, `0.2`, `0.7`, `0.9`, `0.99`, etc.).
+pub fn normalize_effort(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() == 0 || s == "none" || s == "off" || s == "0" || s == "0.0" {
+        return "0"
+    }
+    if s == "minimal" { return "0.1" }
+    if s == "low" { return "0.2" }
+    if s == "medium" || s == "med" { return "0.7" }
+    if s == "high" { return "0.9" }
+    if s == "xhigh" || s == "max" { return "0.99" }
+    let parsed = try std.num.parse_f64(s)
+    if parsed is .Ok(v) {
+        if v <= 0.0 {
+            return "0"
+        }
+        if v < 1.0 {
+            return s.clone()
+        }
+        return "0.99"
+    }
+    "0"
+}
+
+/// True if the normalized effort string enables `<|content_thinking|>` reasoning turns.
+pub fn effort_enables_thinking(effort: str) -> bool {
+    let eff = normalize_effort(effort)
+    if eff == "0" {
+        return false
+    }
+    (std.num.parse_f64(eff) ?? 0.0) > 0.0
+}
+
+/// Raw vocab piece string for `id` (or `""` if out of range).
+pub fn Tokenizer.piece_str(tok: Tokenizer, id: u64) -> str {
+    if id < tok.tokens.len() {
+        tok.tokens[id].clone()
+    } else {
+        ""
+    }
+}
+
+/// True if `id` is EOS or a stop token for the current thinking/non-thinking mode.
+pub fn Tokenizer.is_stop_token_mode(tok: Tokenizer, id: u64, allow_thinking: bool) -> bool {
+    if id == tok.eos_id {
+        return true
+    }
+    if id < tok.tokens.len() {
+        let s = tok.tokens[id]
+        if s == "<|content_model_end_sampling|>" || s == "<|im_end|>" || s == "<|endoftext|>" || s == "<|end|>" || s == "<|eot_id|>" || s == "<|return|>" {
+            return true
+        }
+        if !allow_thinking && s == "<|end_message|>" {
+            return true
+        }
+    }
+    false
+}
+
+/// Format a multi-turn chat conversation into `(cacheable_prefix, dynamic_suffix)`.
+/// The prefix holds all leading `system` messages plus Inkling 2's thinking-effort header
+/// so persistent daemons can snapshot and reuse its KV + short-conv state across requests!
+pub fn Tokenizer.format_chat_split(tok: Tokenizer, messages: [ChatMessage], effort: str) -> (str, str) {
+    let eff = normalize_effort(effort)
+    let thinking = effort_enables_thinking(eff)
+    let prefix: str = ""
+    let suffix: str = ""
+
+    if tok.token_to_id.contains("<|message_user|>") && tok.token_to_id.contains("<|message_model|>") && tok.token_to_id.contains("<|content_text|>") {
+        let idx: u64 = 0
+        while idx < messages.len() && messages[idx].role == "system" {
+            if messages[idx].content.len() > 0 && tok.token_to_id.contains("<|message_system|>") {
+                prefix.push("<|message_system|><|content_text|>${messages[idx].content}<|end_message|>")
+            }
+            idx += 1
+        }
+        if tok.token_to_id.contains("<|message_system|>") {
+            prefix.push("<|message_system|><|content_text|>Thinking effort level: ${eff}<|end_message|>")
+        }
+        while idx < messages.len() {
+            let role = messages[idx].role
+            let content = messages[idx].content
+            if role == "system" {
+                suffix.push("<|message_system|><|content_text|>${content}<|end_message|>")
+            } else if role == "assistant" || role == "model" {
+                suffix.push("<|message_model|><|content_text|>${content}<|end_message|><|content_model_end_sampling|>")
+            } else if role == "tool" && tok.token_to_id.contains("<|message_tool|>") {
+                suffix.push("<|message_tool|><|content_text|>${content}<|end_message|>")
+            } else {
+                suffix.push("<|message_user|><|content_text|>${content}<|end_message|>")
+            }
+            idx += 1
+        }
+        if thinking {
+            suffix.push("<|message_model|>")
+        } else {
+            suffix.push("<|message_model|><|content_text|>")
+        }
+    } else if tok.token_to_id.contains("<|im_start|>") && tok.token_to_id.contains("<|im_end|>") {
+        let idx: u64 = 0
+        while idx < messages.len() && messages[idx].role == "system" {
+            if messages[idx].content.len() > 0 {
+                prefix.push("<|im_start|>system\n${messages[idx].content}<|im_end|>\n")
+            }
+            idx += 1
+        }
+        while idx < messages.len() {
+            suffix.push("<|im_start|>${messages[idx].role}\n${messages[idx].content}<|im_end|>\n")
+            idx += 1
+        }
+        suffix.push("<|im_start|>assistant\n")
+    } else {
+        let idx: u64 = 0
+        while idx < messages.len() && messages[idx].role == "system" {
+            if messages[idx].content.len() > 0 {
+                prefix.push("System: ${messages[idx].content}\n")
+            }
+            idx += 1
+        }
+        while idx < messages.len() {
+            let r = messages[idx].role
+            let tag = if r == "assistant" || r == "model" { "Assistant" } else if r == "system" { "System" } else { "User" }
+            suffix.push("${tag}: ${messages[idx].content}\n")
+            idx += 1
+        }
+        suffix.push("Assistant: ")
+    }
+    (move prefix, move suffix)
+}
+
+/// Format a user + optional system prompt using the checkpoint's native special tokens
+/// with explicit thinking effort (`none`, `minimal`, `low`, `medium`, `high`, or `0..0.99`).
+pub fn Tokenizer.format_chat_prompt_effort(tok: Tokenizer, system_prompt: str, user_prompt: str, effort: str) -> str {
+    let msgs: Vec<ChatMessage> = []
+    if system_prompt.len() > 0 {
+        msgs.push(ChatMessage { role: "system", content: system_prompt.clone() })
+    }
+    msgs.push(ChatMessage { role: "user", content: user_prompt.clone() })
+    let (pre, suf) = tok.format_chat_split(msgs, effort)
+    "${pre}${suf}"
+}

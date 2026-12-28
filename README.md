@@ -234,19 +234,22 @@ Matches `thinkingmachines/Inkling-2-Mini` and `ggml-org/llama.cpp`'s `inkling2.c
 | Path | Responsibility |
 |---|---|
 | `package.blood` / `main.blood` | Package manifest, macOS Metal/ObjC FFI link config, thin CLI entrypoint |
-| `cli/commands.blood` | `inspect`, `run`, `bench`, `selftest`, shared elastic RAM guardian |
-| `cli/serve.blood` | OpenAI HTTP/SSE daemon, LCP prefix cache, `/health`, `/admin/shrink`, `/admin/unload`, idle unload |
+| `cli/{guardian,commands,bench}.blood` | Shared elastic RAM guardian, `inspect`/`run` commands, `bench`/`selftest` |
+| `cli/{serve_protocol,serve}.blood` | HTTP/JSON/SSE/health wire codec; OpenAI daemon, LCP prefix cache, `/admin/shrink`, `/admin/unload` |
 | `cli/download.blood` & `scripts/download-model.sh` | Resumable Hugging Face GGUF downloaders (`curl -C -` + atomic rename) |
 | `format/gguf_{reader,writer}.blood` | Streaming GGUF v3 parser, `inkling2_loop` config loader, synthetic test fixture writer |
 | `quant/{types,legacy,kquants,iq_grids,dispatch}.blood` | All 19 GGML formats (CPU reference dequant + fused dot + `Q4_0`/`Q8_0` quantizers) |
 | `engine/{config,budget,ops,weights}.blood` | Architecture config, RAM budget planner, math ops, single-copy `errdefer` weight loader |
-| `engine/{kv_cache,expert_cache}.blood` | Hybrid SWA/paged KV + NEON unpack + LCP `PrefixCache`; unified LFU-LRU + upper-chunk-draining expert cache |
-| `engine/{forward,prefill,speculative,tokenizer,sampler}.blood` | Decode loop, 256-tok batched prefill, `4–6`-gram drafter + rollback verifier, BPE tokenizer, sampler |
+| `engine/{kv_cache,prefix_cache,expert_cache}.blood` | Hybrid SWA/paged KV + NEON unpack; LCP `PrefixCache` + rollback; LFU-LRU + chunk-draining expert cache |
+| `engine/{scratch,forward_attn,forward_moe,forward}.blood` | Scratch buffers, attention stage, async Hit/Miss MoE stage, thin token forward loop |
+| `engine/{prefill_layer,prefill,speculative}.blood` | 256-tok batched layer prefill, chunk runner + speculative multi-token verifier, `4–6`-gram drafter |
+| `engine/{tokenizer,chat_template,sampler}.blood` | BPE tokenizer + UTF-8 streaming, Inkling 2 chat/`--effort` templates, sampler |
 | `gpu/metal.blood` | Blood `extern service MetalHost` bridge |
-| `csrc/{kernels_msl,iq_grids_msl}.h` | 19-format 128B-coalesced MSL shaders, `NR=2` `Q8_0`/`Q4_K`/`Q6_K`/`NVFP4`, 2-wave fused NVFP4 MoE, `safe_tanh` |
-| `csrc/{metal_bridge,ops_accel,http_server,pretokenizer}.m` | 32 MB chunked slab arena, O(1) handle table, `F_NOCACHE` pread, async Hit/Miss MoE, AMX/NEON, Mach VM telemetry, POSIX HTTP |
+| `csrc/kernels_{legacy,kquants,moe}_msl.h` & `csrc/iq_grids_msl.h` | 19-format 128B-coalesced MSL shaders, `NR=2` `Q8_0`/`Q4_K`/`Q6_K`/`NVFP4`, 2-wave fused NVFP4 MoE, `safe_tanh` |
+| `csrc/metal_{internal.h,arena.m,gemv.m,moe.m}` | 32 MB chunked slab arena + `F_NOCACHE` pread, device init + GEMV/batch, fused 2-wave & async Hit/Miss MoE |
+| `csrc/{ops_accel,http_server,pretokenizer}.m` | Apple AMX/NEON + Mach VM telemetry, POSIX HTTP/SSE server, Unicode BPE pre-tokenizer |
 | `.agents/skills/inkling-worker/` | Planner-worker skill (`SKILL.md`, `ask_inkling.py`, `run_queue.py`) |
-| `tests/*_tests.blood` & `tests/test_overnight_queue.py` | 47 Blood native tests + 8 Python watchdog regression tests |
+| `tests/*_tests.blood` & `tests/test_overnight_queue.py` | 47 Blood native tests (split into core/cache/model/tokenizer/metal_kernels/metal_moe/metal_e2e) + 9 Python watchdog tests |
 
 </details>
 

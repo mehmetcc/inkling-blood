@@ -1,0 +1,209 @@
+namespace inkling
+
+/// Reusable single-token scratch buffers shared across all 48 logical layer visits
+/// so autoregressive decoding allocates almost zero heap memory per token.
+pub struct ScratchBuffers {
+    pub cur: Vec<f32>
+    pub inp_sa: Vec<f32>
+    pub ffn_inp: Vec<f32>
+    pub q_inp: Vec<f32>
+    pub k_inp: Vec<f32>
+    pub v_inp: Vec<f32>
+    pub q_vec: Vec<f32>
+    pub k_raw: Vec<f32>
+    pub k_conv: Vec<f32>
+    pub v_raw: Vec<f32>
+    pub v_conv: Vec<f32>
+    pub r_vec: Vec<f32>
+    pub k_taps: Vec<f32>
+    pub v_taps: Vec<f32>
+    pub sinks: Vec<f32>
+    pub attn_out: Vec<f32>
+    pub gate_vec: Vec<f32>
+    pub o_proj: Vec<f32>
+    pub attn_post: Vec<f32>
+    pub mix_out: Vec<f32>
+    pub norm_scratch: Vec<f32>
+    pub score_scratch: Vec<f32>
+    pub msg_out: Vec<f32>
+    pub ctrl_cat: Vec<f32>
+    pub ctrl_gate: Vec<f32>
+    pub ctrl_tmp: Vec<f32>
+    pub router_logits: Vec<f32>
+    pub router_probs: Vec<f32>
+    pub router_scores: Vec<f32>
+    pub router_used: Vec<bool>
+    pub sel_ids: Vec<u64>
+    pub sel_w: Vec<f32>
+    pub moe_gu_handles: Vec<u64>
+    pub moe_dn_handles: Vec<u64>
+    pub moe_gu_scales: Vec<f32>
+    pub moe_eff_w: Vec<f32>
+    pub moe_accum: Vec<f32>
+    pub ffn_normed: Vec<f32>
+    pub exp_gate_up: Vec<f32>
+    pub exp_act: Vec<f32>
+    pub exp_down: Vec<f32>
+    pub ffn_post: Vec<f32>
+    pub kv_k_row: Vec<f32>
+    pub kv_v_row: Vec<f32>
+    pub kv_k_win: Vec<f32>
+    pub kv_v_win: Vec<f32>
+    pub attn_scores: Vec<f32>
+    pub logits: Vec<f32>
+    pub blocks: Vec<f32>
+    pub prelude_cur: Vec<f32>
+    pub prelude_blocks: Vec<f32>
+    pub prev_bank: Vec<f32>
+    pub prev_out: Vec<f32>
+    pub qkv_x: Vec<f32>
+    pub batch_out: Vec<f32>
+    pub prof_ns: Vec<u64>
+}
+
+fn make_false_bools(n: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _i in 0..n {
+        v.push(false)
+    }
+    v
+}
+
+fn make_zero_u64s(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+fn zeros_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
+    let d = cfg.n_embd
+    let n_q = cfg.n_embd_q()
+    let n_kv = cfg.n_embd_k_gqa()
+    let max_blocks = cfg.n_phys + 4
+    let max_rank = if cfg.loop_cfg.gate_rank > 0 { cfg.loop_cfg.gate_rank } else { 1 }
+    let max_taps = cfg.n_head_kv * cfg.n_shortconv_l_cache
+    ScratchBuffers {
+        cur: zeros_f32(d),
+        inp_sa: zeros_f32(d),
+        ffn_inp: zeros_f32(d),
+        q_inp: zeros_f32(d),
+        k_inp: zeros_f32(d),
+        v_inp: zeros_f32(d),
+        q_vec: zeros_f32(n_q),
+        k_raw: zeros_f32(n_kv),
+        k_conv: zeros_f32(n_kv),
+        v_raw: zeros_f32(n_kv),
+        v_conv: zeros_f32(n_kv),
+        r_vec: zeros_f32(cfg.n_relative * cfg.n_head),
+        k_taps: zeros_f32(max_taps),
+        v_taps: zeros_f32(max_taps),
+        sinks: zeros_f32(cfg.n_head),
+        attn_out: zeros_f32(n_q),
+        gate_vec: zeros_f32(n_q),
+        o_proj: zeros_f32(d),
+        attn_post: zeros_f32(d),
+        mix_out: zeros_f32(d * 4),
+        norm_scratch: zeros_f32(max_blocks * d),
+        score_scratch: zeros_f32(max_blocks),
+        msg_out: zeros_f32(d * 4),
+        ctrl_cat: zeros_f32(d * 2),
+        ctrl_gate: zeros_f32(max_rank),
+        ctrl_tmp: zeros_f32(d),
+        router_logits: zeros_f32(cfg.n_experts),
+        router_probs: zeros_f32(cfg.n_experts),
+        router_scores: zeros_f32(cfg.n_experts),
+        router_used: make_false_bools(cfg.n_experts),
+        sel_ids: make_zero_u64s(cfg.n_expert_used),
+        sel_w: zeros_f32(cfg.n_expert_used),
+        moe_gu_handles: make_zero_u64s(cfg.n_expert_used),
+        moe_dn_handles: make_zero_u64s(cfg.n_expert_used),
+        moe_gu_scales: zeros_f32(cfg.n_expert_used),
+        moe_eff_w: zeros_f32(cfg.n_expert_used),
+        moe_accum: zeros_f32(d),
+        ffn_normed: zeros_f32(d),
+        exp_gate_up: zeros_f32(cfg.n_ff_exp * 2),
+        exp_act: zeros_f32(cfg.n_ff_exp),
+        exp_down: zeros_f32(d),
+        ffn_post: zeros_f32(d),
+        kv_k_row: zeros_f32(n_kv),
+        kv_v_row: zeros_f32(n_kv),
+        kv_k_win: zeros_f32(max_ctx * cfg.head_dim),
+        kv_v_win: zeros_f32(max_ctx * cfg.head_dim),
+        attn_scores: zeros_f32(max_ctx),
+        logits: zeros_f32(cfg.vocab_size_padded),
+        blocks: zeros_f32(max_blocks * d),
+        prelude_cur: zeros_f32(d),
+        prelude_blocks: zeros_f32(max_blocks * d),
+        prev_bank: zeros_f32(max_blocks * d),
+        prev_out: zeros_f32(d),
+        qkv_x: zeros_f32(d * 3),
+        batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head + max_taps * 2),
+        prof_ns: make_zero_u64s(8),
+    }
+}
+
+
+/// Zero-allocation top-k MoE router selection writing directly into `ScratchBuffers`.
+fn select_top_k_experts_into(
+    logits: [f32],
+    bias_opt: Option<[f32]>,
+    top_k: u64,
+    route_scale: f32,
+    mut probs: [f32],
+    mut scores: [f32],
+    mut used: [bool],
+    mut sel_ids: [u64],
+    mut sel_w: [f32],
+) {
+    let n = logits.len()
+    for i in 0..n {
+        let p = sigmoid_f32(logits[i])
+        probs[i] = p
+        let b = match bias_opt {
+            .Some(bv) => bv[i],
+            .None => 0.0,
+        }
+        scores[i] = p + b
+        used[i] = false
+    }
+
+    let w_sum: f32 = 0.0
+    for k in 0..top_k {
+        let best_i: u64 = 0
+        let best_s: f32 = -1.0e30
+        let found = false
+        for i in 0..n {
+            if !used[i] && (!found || scores[i] > best_s) {
+                found = true
+                best_i = i
+                best_s = scores[i]
+            }
+        }
+        used[best_i] = true
+        sel_ids[k] = best_i
+        sel_w[k] = probs[best_i]
+        w_sum += probs[best_i]
+    }
+
+    let denom = if w_sum > 1.0e-20 { w_sum } else { 1.0e-20 }
+    for k in 0..top_k {
+        sel_w[k] = (sel_w[k] / denom) * route_scale
+    }
+}
+
+fn copy_f32(src: [f32], mut dst: [f32]) {
+    for i in 0..src.len() {
+        dst[i] = src[i]
+    }
+}
+

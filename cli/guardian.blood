@@ -1,0 +1,68 @@
+namespace inkling
+
+/// Shared elastic System Health Guardian budget calculation used by `inkling run` and `inkling serve`.
+/// `cur_cache_bytes` is the expert cache's current resident bytes (0 at initial load).
+/// Uses macOS `HOST_VM_INFO64` reclaimable memory + `kern.memorystatus_vm_pressure_level`
+/// WITHOUT double-subtracting already-allocated model weights!
+fn compute_guardian_cache_bytes_live(
+    model: InklingModel,
+    kv: KvCache,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    cur_cache_bytes: u64,
+    use_metal: bool,
+) -> (u64, u64, u64) needs { MetalHost } {
+    let rec_max = if use_metal { metal_recommended_max_bytes() } else { 0 }
+    let live_avail = if use_metal { sys_available_ram() } else { 0 }
+    let budget_bytes = if expert_cache_mb > 0 {
+        expert_cache_mb * 1024 * 1024
+    } else if use_metal && rec_max > 0 {
+        let pressure = sys_memory_pressure()
+        let cur_phys = sys_phys_footprint()
+        // Cap auto-guardian strictly at 65% of Metal's recommendedMaxWorkingSetSize
+        // (~7.7 GB total footprint -> ~6.2 GB expert cache on 16 GB M3) so desktop
+        // apps + macOS stay swap-free under sustained multi-turn daemon load!
+        let gpu_cap = (rec_max * 65) / 100
+        let scratch_est = scratch_budget_bytes(model.cfg, ctx_len)
+        let fixed_used = model.pinned_bytes + kv.kv_allocated_bytes() + kv.conv_allocated_bytes() + scratch_est
+        if pressure >= 4 {
+            // CRITICAL (red) pressure: immediately shed down to safe minimum (~512 MB)
+            let crit_cap: u64 = 512u64 * 1024 * 1024
+            if crit_cap < model.streamed_expert_total_bytes { crit_cap } else { model.streamed_expert_total_bytes }
+        } else if pressure == 2 {
+            // WARN (yellow) pressure: shrink gently by 25% (floor 1.5 GB) so macOS avoids swap
+            let warn_floor: u64 = 1536u64 * 1024 * 1024
+            let target = if cur_cache_bytes > warn_floor { (cur_cache_bytes * 3) / 4 } else { warn_floor }
+            let clamped = if target > warn_floor { target } else { warn_floor }
+            if clamped < model.streamed_expert_total_bytes { clamped } else { model.streamed_expert_total_bytes }
+        } else {
+            // NORMAL (green) pressure: reserve 1.25 GB OS breathing margin out of `live_avail`
+            // so macOS stays at pressure=1 (zero memory compression) when desktop apps are open,
+            // while still scaling up to `gpu_cap` (~6.2 GB cache) when apps are closed overnight.
+            let os_headroom: u64 = 1280u64 * 1024 * 1024
+            let usable_avail = if live_avail > os_headroom { live_avail - os_headroom } else { 0 }
+            let total_headroom = cur_phys + usable_avail
+            let safe_ceiling = if total_headroom < gpu_cap { total_headroom } else { gpu_cap }
+            let raw_avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
+            let green_floor: u64 = 3072u64 * 1024 * 1024
+            let max_floor = if gpu_cap > fixed_used { gpu_cap - fixed_used } else { 0 }
+            let eff_floor = if green_floor < max_floor { green_floor } else { max_floor }
+            let target = if raw_avail > eff_floor { raw_avail } else { eff_floor }
+            if target < model.streamed_expert_total_bytes { target } else { model.streamed_expert_total_bytes }
+        }
+    } else {
+        model.streamed_expert_total_bytes
+    }
+    (budget_bytes, rec_max, live_avail)
+}
+
+fn compute_guardian_cache_bytes(
+    model: InklingModel,
+    kv: KvCache,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    use_metal: bool,
+) -> (u64, u64, u64) needs { MetalHost } {
+    compute_guardian_cache_bytes_live(model, kv, ctx_len, expert_cache_mb, 0, use_metal)
+}
+
