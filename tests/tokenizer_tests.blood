@@ -184,6 +184,12 @@ test "http request and openai chat completion json parser" {
     }
     assert hreq.method == "POST"
     assert hreq.path == "/v1/chat/completions"
+    assert hreq.query == "foo=1"
+    assert parse_shrink_target_mb("", "") == 1024
+    assert parse_shrink_target_mb("target_mb=512", "") == 512
+    assert parse_shrink_target_mb("a=1&target_mb=2048&b=2", "") == 2048
+    assert parse_shrink_target_mb("target_mb=512", "{\"target_mb\": 768}") == 768
+    assert parse_shrink_target_mb("", "{\"target_mb\": 0}") == 0
     match parse_chat_completion_req(hreq.body, "0") {
         .Ok(creq) => {
             assert creq.model == "inkling-2-mini"

@@ -14,10 +14,11 @@ pub struct ServeConfig {
     pub speculative: bool
 }
 
-/// Parsed HTTP/1.1 request line + body.
+/// Parsed HTTP/1.1 request line + query + body.
 pub struct HttpReq {
     pub method: str
     pub path: str
+    pub query: str
     pub body: str
 }
 
@@ -87,10 +88,10 @@ pub fn parse_http_request(raw: [u8]) -> Option<HttpReq> {
     let method = parts[0].clone()
     let raw_path = parts[1]
     let qfind = try raw_path.find("?")
-    let path = if qfind is .Ok(qpos) {
-        raw_path[0..qpos].clone()
+    let (path, query) = if qfind is .Ok(qpos) {
+        (raw_path[0..qpos].clone(), raw_path[(qpos + 1)..raw_path.len()].clone())
     } else {
-        raw_path.clone()
+        (raw_path.clone(), "")
     }
     let body = if hdr_end < raw.len() {
         std.text.from_utf8_slice(raw[hdr_end..raw.len()]) catch {
@@ -99,7 +100,40 @@ pub fn parse_http_request(raw: [u8]) -> Option<HttpReq> {
     } else {
         ""
     }
-    .Some(HttpReq { method: move method, path: move path, body: move body })
+    .Some(HttpReq { method: move method, path: move path, query: move query, body: move body })
+}
+
+/// Parse `target_mb` for `POST /admin/shrink` from JSON body (`{"target_mb": N}`)
+/// or query string (`target_mb=N`), defaulting to 1024 MB.
+pub fn parse_shrink_target_mb(query: str, body: str) -> u64 {
+    let trimmed = body.trim()
+    if trimmed.len() > 0 {
+        let parsed = try std.json.Value.parse(trimmed)
+        if parsed is .Ok(root) {
+            if root.get_view("target_mb") is .Some(tv) {
+                if tv.as_u64() is .Some(n) {
+                    return n
+                }
+                if tv.as_f64() is .Some(f) && f >= 0.0 {
+                    return f.to_u64()
+                }
+            }
+        }
+    }
+    if query.len() > 0 {
+        let pairs = query.split("&")
+        for i in 0..pairs.len() {
+            let p = pairs[i]
+            if p.starts_with("target_mb=") {
+                let val = p[10..p.len()]
+                let parsed_u: Option<u64> = try std.num.parse_u64(val)
+                if parsed_u is .Some(n) {
+                    return n
+                }
+            }
+        }
+    }
+    1024
 }
 
 fn extract_message_content(msg_val: view std.json.Value) -> str {
@@ -866,7 +900,7 @@ pub fn cmd_serve(cfg: ServeConfig) needs { std.sys.Fs, std.sys.Stdio, MetalHost,
     defer { MetalHost.http_close(listen_fd) }
 
     print_line("inkling serve listening on http://${cfg.host}:${cfg.port}")?
-    print_line("  Endpoints:    POST /v1/chat/completions | GET /v1/models | GET /health")?
+    print_line("  Endpoints:    POST /v1/chat/completions | GET /v1/models | GET /health | POST /admin/shrink | POST /admin/unload")?
     print_line("  Idle unload:  ${cfg.idle_timeout_s}s (0 = keep loaded) | default effort=${cfg.default_effort}")?
 
     let rt_opt: Option<LoadedRuntime> = .Some(load_daemon_runtime(cfg)?)
@@ -930,6 +964,28 @@ pub fn cmd_serve(cfg: ServeConfig) needs { std.sys.Fs, std.sys.Stdio, MetalHost,
         }
         if hreq.method == "GET" && (hreq.path == "/v1/models" || hreq.path == "/models") {
             http_send_json(client_fd, "200 OK", build_models_json("inkling-2-mini"))
+            continue
+        }
+        if hreq.method == "POST" && hreq.path == "/admin/shrink" {
+            let target_mb = parse_shrink_target_mb(hreq.query, hreq.body)
+            let taken = std.mem.take(mut rt_opt)
+            if taken is .Some(rt) {
+                let before_mb = rt.ec.resident_bytes / (1024 * 1024)
+                rt.ec.resize_budget(target_mb * 1024 * 1024)
+                metal_trim_scratch()
+                let after_mb = rt.ec.resident_bytes / (1024 * 1024)
+                rt_opt = .Some(move rt)
+                print_line("[admin] shrink target=${target_mb}MB | cache=${before_mb}MB->${after_mb}MB chunks=${metal_arena_chunks()} phys=${fmt_mb(sys_phys_footprint())}")?
+            }
+            http_send_json(client_fd, "200 OK", build_health_json(cfg, rt_opt, stats))
+            continue
+        }
+        if hreq.method == "POST" && hreq.path == "/admin/unload" {
+            if rt_opt.is_some() {
+                unload_daemon_runtime(mut rt_opt)
+                print_line("[admin] unloaded Metal buffers (live_bufs=${metal_live_count()}, chunks=${metal_arena_chunks()}, phys=${fmt_mb(sys_phys_footprint())})")?
+            }
+            http_send_json(client_fd, "200 OK", build_health_json(cfg, rt_opt, stats))
             continue
         }
         if hreq.method == "POST" && (hreq.path == "/v1/chat/completions" || hreq.path == "/chat/completions") {

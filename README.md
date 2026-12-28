@@ -177,7 +177,7 @@ Keep the Metal expert cache warm in RAM and expose an **OpenAI-compatible HTTP +
 ```
 
 Features built into `inkling serve`:
-- **OpenAI-compatible endpoints**: `POST /v1/chat/completions` (`stream: true` SSE & `stream: false` JSON, `messages`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `reasoning_effort` returning separate `reasoning_content` + `content`), `GET /v1/models`, `GET /health`.
+- **OpenAI-compatible endpoints**: `POST /v1/chat/completions` (`stream: true` SSE & `stream: false` JSON, `messages`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `reasoning_effort` returning separate `reasoning_content` + `content`), `GET /v1/models`, `GET /health`, plus on-demand memory control endpoints `POST /admin/shrink` (`{"target_mb": N}` — drains 32 MB arena chunks in `<5 ms` before heavy builds) and `POST /admin/unload` (frees all Metal memory back to `0 MB` immediately).
 - **Multi-slot Longest-Common-Prefix (LCP) KV + short-conv caching**: Pins slot 0 for leading `system` messages + effort header (so single-turn coding batches reuse it) AND caches recent multi-turn conversation histories in slots 1..3 — cutting 545-token multi-turn prefill from `113s` → **`4.4s` (25.7× faster)**!
 - **Elastic live-RAM guardian + warm LFU-LRU Metal expert cache**: Dynamically resizes the expert cache based on `HOST_VM_INFO64` + `kern.memorystatus_vm_pressure_level` (expanding up to ~6.7 GB under green pressure and shedding `MTLBuffer`s immediately under yellow/red pressure).
 - **Zero-RAM N-gram speculative decoding**: Reaches **81–100% draft acceptance** on code refactoring / editing tasks (`4.4–6.25 tok/s` on 14.65 GB `UD-IQ4_XS` on 16 GB M3 Air).

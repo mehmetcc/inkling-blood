@@ -66,7 +66,10 @@ cd /Users/newton/Desktop/Projects/inkling-blood && \
 
 Wait until `curl -fsS http://127.0.0.1:8080/health` returns `"status":"ok"`.
 - **Keep requests sequential:** `inkling serve` serves one completion at a time on the Metal GPU; do not fan out parallel HTTP requests to it.
-- **Health signals in `/health`:** check `loaded`, `phys_mb`, `avail_mb`, `vm_pressure` (`1`=green, `2`=yellow, `4`=red), `cache_hit_pct`, `prefix_hits`, `prefix_tokens_saved`, and `spec_accepted`/`spec_drafted`. Leaving `--expert-cache-mb 0` uses the **elastic live-RAM guardian**, which automatically expands up to ~6.7 GB under green pressure and sheds Metal slabs immediately if macOS signals yellow/red pressure.
+- **Health signals in `/health`:** check `loaded`, `phys_mb`, `avail_mb`, `vm_pressure` (`1`=green, `2`=yellow, `4`=red), `metal_arena_chunks`, `cache_hit_pct`, `prefix_hits`, `prefix_tokens_saved`, and `spec_accepted`/`spec_drafted`. Leaving `--expert-cache-mb 0` uses the **elastic live-RAM guardian** (1.25 GB OS breathing margin, draining 32 MB arena chunks immediately on yellow/red pressure).
+- **On-demand memory control endpoints** (use whenever a build/test step needs extra RAM):
+  - `POST http://127.0.0.1:8080/admin/shrink` with `{"target_mb": 1024}` (or `?target_mb=1024`): immediately drains upper 32 MB Metal arena chunks back to macOS in `<5 ms` without unloading the model; the elastic guardian expands back automatically on the next inference call.
+  - `POST http://127.0.0.1:8080/admin/unload`: immediately unloads the model and frees all Metal memory (`metal_live_bufs = 0`, `metal_arena_chunks = 0`); the next `/v1/chat/completions` reloads transparently in ~0.85s.
 
 ---
 
@@ -129,3 +132,71 @@ python3 ~/.gemini/config/skills/inkling-worker/scripts/ask_inkling.py \
 2. **Logic & edge-case check**: check empty inputs, `None`/nulls, off-by-one bounds, error paths, and resource cleanup against your spec.
 3. **Integrate & run real checks**: apply the edit and run the project's actual compiler, typechecker, linter, and unit tests (`cargo test`, `pytest`, `blood test`, `tsc`, etc.).
 4. **1-retry cap**: if verification fails, send Inkling **one** targeted repair prompt containing the exact failing snippet + exact compiler/test error message. If the second attempt still fails, take over and write the fix yourself—never burn multiple minutes retrying a task outside the model's weight class.
+
+---
+
+## 6. Overnight / Autonomous Batch Mode (Planner-Driven, Zero Cloud Quota Burn)
+
+For large milestones or overnight runs where preserving cloud 5h quota matters, **do not keep a cloud agent awake in a live loop calling Inkling 30+ times**. Instead, split the work into a **contract-first planning phase** and an **offline local execution phase** driven by [run_queue.py](./scripts/run_queue.py):
+
+### Phase 1 — Planner Setup (Cloud, ~10–20 min)
+1. **Build the real scaffold & shared contracts first:** create the project layout, shared types/schemas/interfaces, route/module stubs, and executable acceptance checks so the baseline already compiles/runs.
+2. **Choose delegation scope realistically for the stack:**
+   - **High pass rate:** mainstream languages Inkling knows cold (Python, TypeScript, JavaScript, Go, SQL, HTML/CSS) — endpoints, schemas, components, helpers, validators, fixtures, unit/API tests.
+   - **Moderate pass rate (provide compiling examples + exact signatures):** niche/newer/pre-alpha languages (e.g. Blood, Gleam, Zig) or unfamiliar frameworks — include a short compiling reference snippet inside each prompt and expect some tasks to quarantine for morning review.
+   - **Keep in planner / morning review:** novel algorithms, deep systems internals (e.g. custom storage engines), security/crypto, and tricky cross-file integration glue.
+3. **Write a stack-agnostic `tasks.json` queue** tailored to the project's actual toolchain and memory profile:
+   - Each task specifies `id`, optional `depends_on`, `prompt` (or `prompt_file`), `out` (and optional `append` / `strip_fences`), `verify_cmd`, `max_tokens`, `effort`, and `max_retries` (default `1`).
+   - **Choose `pre_verify_memory` and `verify_env` appropriately for each command** instead of hardcoding one rule:
+     - `"keep"` (default): lightweight checks (`pytest`, `ruff`, `tsc --noEmit`, `go test` on small packages) that fit comfortably inside the guardian's `1.25 GB` OS margin.
+     - `"shrink"` (`pre_verify_shrink_mb`, e.g. `1024`): medium-to-heavy compilers/bundlers (`vitest`, `vite build`, `blood build`, `cargo check`) — calls `POST /admin/shrink` right before verification and lets the elastic guardian re-expand on the next task.
+     - `"unload"`: very heavy builds (`cargo test --release`, large `next build`, C++/LLVM links, Docker) — calls `POST /admin/unload` before verification so the build gets the full 16 GB.
+     - Cap parallel compiler memory via `verify_env` when appropriate (e.g. `NODE_OPTIONS=--max-old-space-size=1024`, `CARGO_BUILD_JOBS=2`).
+
+Minimal `tasks.json` example:
+```json
+{
+  "cwd": ".",
+  "base_url": "http://127.0.0.1:8080",
+  "max_retries": 1,
+  "max_swap_growth_mb": 512,
+  "pre_verify_memory": "keep",
+  "unload_on_finish": true,
+  "final_verify_cmd": "pytest -q && npx tsc --noEmit",
+  "final_verify_memory": "shrink",
+  "tasks": [
+    {
+      "id": "formatters",
+      "out": "src/utils/formatters.ts",
+      "prompt": "...",
+      "max_tokens": 384,
+      "verify_cmd": "npx tsc --noEmit && npx vitest run src/utils/formatters.test.ts"
+    },
+    {
+      "id": "heavy-build-step",
+      "depends_on": ["formatters"],
+      "out": "src/app/bundle_entry.ts",
+      "prompt": "...",
+      "pre_verify_memory": "shrink",
+      "pre_verify_shrink_mb": 1024,
+      "verify_env": { "NODE_OPTIONS": "--max-old-space-size=1024" },
+      "verify_cmd": "npm run build"
+    }
+  ]
+}
+```
+
+### Phase 2 — Offline Overnight Execution (Local Mac, 0 Cloud Tokens)
+Validate the DAG first (`--dry-run`), then run it locally against `inkling serve` (`--expert-cache-mb 0` so elastic resizing is active):
+
+```bash
+python3 ~/.gemini/config/skills/inkling-worker/scripts/run_queue.py tasks.json --dry-run
+python3 ~/.gemini/config/skills/inkling-worker/scripts/run_queue.py tasks.json
+# If interrupted or after fixing a blocker, resume skipping already-done tasks:
+python3 ~/.gemini/config/skills/inkling-worker/scripts/run_queue.py tasks.json --resume
+```
+
+What `run_queue.py` guarantees automatically:
+- **Clean quarantine:** if a task fails `1 + max_retries` attempts, the runner restores the exact previous file (or deletes a newly created broken file), marks it `blocked` with the full error log, skips transitive dependents, and keeps executing independent tasks.
+- **Hardware safety watchdog:** monitors `/health` (`vm_pressure`, `phys_mb`, `metal_arena_chunks`) and `sysctl vm.swapusage` after every task; shrinks & cools down on yellow pressure (`2`), and halts + calls `POST /admin/unload` on red pressure (`4`) or swap growth exceeding `max_swap_growth_mb`.
+- **Morning handoff (`tasks.json.report.md`):** summarizes passed/blocked/skipped tasks, exact failure logs, peak `phys_mb`, and swap delta so the planner only spends a few minutes in the morning finishing any blocked items or integration glue.
