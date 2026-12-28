@@ -316,6 +316,9 @@ fn build_health_json(
         let hit_pct = if tot > 0 { (st.hits * 100) / tot } else { 0 }
         w.field_u64("cache_hit_pct", hit_pct)
         w.field_u64("cache_resident_mb", st.resident_bytes / (1024 * 1024))
+        w.field_u64("cache_min_slab_bytes", rt.ec.min_slab_bytes)
+        w.field_u64("cache_max_bytes", st.max_bytes)
+        w.field_u64("cache_resident_bytes", st.resident_bytes)
         w.field_u64("cache_max_mb", st.max_bytes / (1024 * 1024))
         w.field_u64("prefix_cache_slots", rt.prefix_cache.entries.len())
     }

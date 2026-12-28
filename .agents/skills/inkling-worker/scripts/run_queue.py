@@ -6,22 +6,25 @@ Designed for planner-worker overnight or batch execution with zero cloud quota b
 - Executes ready tasks sequentially against local `inkling serve` (`http://127.0.0.1:8080`).
 - Supports per-task memory policies before verification (`keep` | `shrink` | `unload`)
   using `POST /admin/shrink` and `POST /admin/unload` so lightweight checks (pytest/tsc)
-  keep the Metal cache warm while heavy compilers (cargo/blood/clang/next build) never swap.
+  can release model memory before heavy compilers run.
 - Feeds compiler/test failures back to Inkling up to `max_retries` times; on persistent
   failure, restores the original file (quarantine), skips transitive dependents, and continues.
-- Monitors macOS `vm_pressure` (`/health`) and `sysctl vm.swapusage` after every task;
+- Samples macOS pressure and swap activity during generation and build verification;
   cools down on yellow pressure and halts + unloads Metal buffers on red pressure or runaway swap.
 - Persists resumable state (`<queue>.state.json`) and writes a morning report (`<queue>.report.md`).
 """
 
 import argparse
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
-import urllib.error
+from concurrent.futures import Future, wait
+from threading import Thread
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -55,7 +58,7 @@ def http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = No
 
 def get_swap_used_mb() -> float | None:
     try:
-        out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL, timeout=5)
         # Handles both English decimal '.' and locale decimal ',' (e.g. "used = 8103,38M")
         m = re.search(r"used\s*=\s*([0-9]+(?:[.,][0-9]+)?)([MGT])", out)
         if not m:
@@ -98,37 +101,120 @@ def call_inkling_chat(
     return content, meta
 
 
-def apply_memory_policy(base_url: str, policy: str, shrink_mb: int) -> dict[str, Any] | None:
-    base = base_url.rstrip("/")
+class HealthStop(Exception):
+    """Stop this queue invocation and leave interrupted work pending for resume."""
+
+
+POLL_SECONDS = 2
+
+
+def sample_host(state: dict, limit_mb: float) -> None:
     try:
-        if policy == "unload":
-            return http_json(f"{base}/admin/unload", method="POST", payload={}, timeout=30)
-        if policy == "shrink":
-            return http_json(f"{base}/admin/shrink", method="POST", payload={"target_mb": shrink_mb}, timeout=30)
-    except Exception as e:
-        print(f"[watchdog] warning: memory policy '{policy}' failed: {e}", file=sys.stderr)
-    return None
+        pressure = int(subprocess.check_output(
+            ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True, timeout=5
+        ))
+        vm = subprocess.check_output(["vm_stat"], text=True, timeout=5)
+        page = re.search(r"page size of (\d+) bytes", vm)
+        count = re.search(r"^Swapouts:\s*(\d+)\.", vm, re.MULTILINE)
+        used = get_swap_used_mb()
+        if pressure not in (1, 2, 4) or not page or not count or used is None:
+            raise ValueError("incomplete pressure or swap counters")
+        total = int(page[1]) * int(count[1])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise HealthStop(f"macOS memory telemetry unavailable: {exc}") from exc
+
+    state["peak_pressure"] = max(state["peak_pressure"], pressure)
+    state["last_pressure"] = pressure
+    baseline = state.setdefault("swapout_start_bytes", total)
+    if total < baseline:
+        raise HealthStop("macOS swap-out counter reset during run")
+    if state["swap_start_mb"] is None:
+        state["swap_start_mb"] = used
+    state["swap_end_mb"] = used
+    state["swap_delta_mb"] = used - state["swap_start_mb"]
+    state["swapout_mb"] = (total - baseline) / (1024 * 1024)
+    if pressure == 4 or max(state["swap_delta_mb"], state["swapout_mb"]) > limit_mb:
+        raise HealthStop(
+            f"pressure={pressure}, net swap={state['swap_delta_mb']:+.3f} MB, "
+            f"cumulative swap-outs={state['swapout_mb']:.3f} MB, limit={limit_mb:g} MB"
+        )
 
 
-def run_verify(cmd: str, cwd: str, extra_env: dict[str, str] | None, timeout_s: int) -> tuple[bool, str]:
+def apply_memory_policy(base_url: str, policy: str, shrink_mb: int) -> None:
+    if policy == "keep":
+        return
+    if policy not in ("shrink", "unload"):
+        raise HealthStop(f"unknown memory policy {policy!r}")
+    try:
+        if policy == "shrink" and shrink_mb < 0:
+            raise ValueError("shrink target must be nonnegative")
+        payload = {"target_mb": shrink_mb} if policy == "shrink" else {}
+        h = http_json(f"{base_url.rstrip('/')}/admin/{policy}", method="POST", payload=payload, timeout=30)
+        if h.get("loaded") is False and h.get("metal_live_bufs") == 0 and h.get("metal_arena_chunks") == 0:
+            return
+        if policy == "shrink" and h.get("loaded") is True:
+            keys = ("cache_min_slab_bytes", "cache_max_bytes", "cache_resident_bytes")
+            if any(key in h for key in keys):
+                floor, budget, resident = (h.get(key) for key in keys)
+                if all(type(n) is int and n >= 0 for n in (floor, budget, resident)):
+                    if resident <= budget == max(floor, shrink_mb * 1024 * 1024):
+                        return
+            else:
+                # Older daemons expose truncated MiB and cannot confirm a minimum-slab clamp.
+                sizes = [h.get("cache_resident_mb"), h.get("cache_max_mb")]
+                if all(type(size) is int and 0 <= size <= shrink_mb for size in sizes):
+                    return
+        raise ValueError("daemon did not confirm the requested memory state")
+    except Exception as exc:
+        raise HealthStop(f"{policy} failed: {exc}") from exc
+
+
+def monitored_chat(check, **kwargs):
+    check()
+    result = Future()
+
+    def request():
+        try:
+            result.set_result(call_inkling_chat(**kwargs))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # A stopped queue can discard a late response. Only the main thread writes files.
+    Thread(target=request, name="inkling-chat", daemon=True).start()
+    while not wait([result], timeout=POLL_SECONDS).done:
+        check()
+    check()
+    return result.result()
+
+
+def run_verify(cmd: str, cwd: str, extra_env: dict[str, str] | None, timeout_s: int, check) -> tuple[bool, str]:
     env = os.environ.copy()
     if extra_env:
         env.update({k: str(v) for k, v in extra_env.items()})
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout_s,
-        )
-        return proc.returncode == 0, proc.stdout or ""
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        return False, f"[verify timed out after {timeout_s}s]\n{out}"
+    check()
+    deadline = time.monotonic() + timeout_s
+    with subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout_s)
+                try:
+                    output, _ = proc.communicate(timeout=min(POLL_SECONDS, remaining))
+                except subprocess.TimeoutExpired:
+                    check()
+                    continue
+                return proc.returncode == 0, output
+        except BaseException as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = proc.communicate()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                return False, f"[verify timed out after {timeout_s}s]\n{output}"
+            raise
 
 
 def truncate_log(text: str, max_chars: int = 3500) -> str:
@@ -145,6 +231,8 @@ def write_report(report_path: Path, queue_path: Path, state: dict[str, Any]) -> 
     for t in tasks.values():
         counts[t["status"]] = counts.get(t["status"], 0) + 1
 
+    swapouts = state.get("swapout_mb")
+    swapout_text = "unavailable" if swapouts is None else f"{swapouts:.2f} MiB"
     lines = [
         f"# Overnight Queue Report (`{queue_path.name}`)",
         "",
@@ -152,10 +240,11 @@ def write_report(report_path: Path, queue_path: Path, state: dict[str, Any]) -> 
         + (f" ({state['halt_reason']})" if state.get("halt_reason") else ""),
         f"- **Tasks**: `{counts['done']}` done, `{counts['blocked']}` blocked, "
         f"`{counts['skipped']}` skipped (dependency blocked), `{counts['pending']}` pending",
-        f"- **Peak Metal `phys_mb`**: `{state.get('peak_phys_mb', 0)} MB` | "
+        f"- **Highest sampled daemon `phys_mb`**: `{state.get('peak_phys_mb', 0)} MB` | "
         f"**Peak `vm_pressure`**: `{state.get('peak_pressure', 1)}`",
         f"- **Swap delta**: `{state.get('swap_delta_mb', 0.0):+.1f} MB` "
         f"(start `{state.get('swap_start_mb')}` MB → end `{state.get('swap_end_mb')}` MB)",
+        f"- **System swap-outs this invocation**: `{swapout_text}`",
         f"- **Elapsed**: `{state.get('elapsed_s', 0.0):.1f}s`",
         "",
         "## Task Summary",
@@ -204,7 +293,7 @@ def main() -> int:
     ap.add_argument("queue", help="Path to tasks.json queue specification")
     ap.add_argument("--resume", action="store_true", help="Resume from existing <queue>.state.json (skipping done tasks)")
     ap.add_argument("--base-url", default="", help="Override inkling serve URL (default from queue or http://127.0.0.1:8080)")
-    ap.add_argument("--max-swap-growth-mb", type=float, default=-1.0, help="Halt if macOS swap grows more than this many MB")
+    ap.add_argument("--max-swap-growth-mb", type=float, default=None, help="Maximum net swap growth or cumulative swap-outs in MiB per invocation (0 allows no growth)")
     ap.add_argument("--dry-run", action="store_true", help="Validate queue DAG and print execution order without running")
     args = ap.parse_args()
 
@@ -221,9 +310,11 @@ def main() -> int:
     default_shrink_mb = int(spec.get("pre_verify_shrink_mb", 1024))
     max_swap_growth = (
         args.max_swap_growth_mb
-        if args.max_swap_growth_mb >= 0
+        if args.max_swap_growth_mb is not None
         else float(spec.get("max_swap_growth_mb", 512.0))
     )
+    if not math.isfinite(max_swap_growth) or max_swap_growth < 0:
+        ap.error("swap limit must be finite and nonnegative")
     unload_on_finish = bool(spec.get("unload_on_finish", True))
 
     raw_tasks: list[dict[str, Any]] = spec.get("tasks", [])
@@ -265,7 +356,7 @@ def main() -> int:
             "halt_reason": "",
             "peak_phys_mb": 0,
             "peak_pressure": 1,
-            "swap_start_mb": get_swap_used_mb(),
+            "swap_start_mb": None,
             "swap_end_mb": None,
             "swap_delta_mb": 0.0,
             "elapsed_s": 0.0,
@@ -287,239 +378,253 @@ def main() -> int:
     t_run_start = time.monotonic()
 
     def save_checkpoint() -> None:
-        cur_swap = get_swap_used_mb()
-        state["swap_end_mb"] = cur_swap
-        if state["swap_start_mb"] is not None and cur_swap is not None:
-            state["swap_delta_mb"] = cur_swap - state["swap_start_mb"]
         state["elapsed_s"] = time.monotonic() - t_run_start
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         write_report(report_path, queue_path, state)
 
-    save_checkpoint()
+    def check() -> None:
+        sample_host(state, max_swap_growth)
 
-    while True:
-        # Mark tasks skipped if any dependency is blocked or skipped
-        progressed = False
-        for t in raw_tasks:
-            tid = t["id"]
-            if state["tasks"][tid]["status"] != "pending":
-                continue
-            deps = t.get("depends_on", [])
-            bad_deps = [d for d in deps if state["tasks"][d]["status"] in ("blocked", "skipped")]
-            if bad_deps:
-                state["tasks"][tid]["status"] = "skipped"
-                state["tasks"][tid]["note"] = f"skipped due to blocked dep(s): {', '.join(bad_deps)}"
-                progressed = True
+    finish_unload_confirmed = False
 
-        # Pick next ready pending task
-        ready_task = None
-        for t in raw_tasks:
-            tid = t["id"]
-            if state["tasks"][tid]["status"] != "pending":
-                continue
-            deps = t.get("depends_on", [])
-            if all(state["tasks"][d]["status"] == "done" for d in deps):
-                ready_task = t
-                break
+    # Baselines belong to this invocation, including after an explicit resume or reboot.
+    state.update(run_status="running", halt_reason="", swap_start_mb=None, swap_end_mb=None, swap_delta_mb=0)
+    for key in ("swapout_start_bytes", "swapout_mb", "final_verify"):
+        state.pop(key, None)
+    try:
+        check()
+        save_checkpoint()
+        while True:
+            # Mark tasks skipped if any dependency is blocked or skipped
+            progressed = False
+            for t in raw_tasks:
+                tid = t["id"]
+                if state["tasks"][tid]["status"] != "pending":
+                    continue
+                deps = t.get("depends_on", [])
+                bad_deps = [d for d in deps if state["tasks"][d]["status"] in ("blocked", "skipped")]
+                if bad_deps:
+                    state["tasks"][tid]["status"] = "skipped"
+                    state["tasks"][tid]["note"] = f"skipped due to blocked dep(s): {', '.join(bad_deps)}"
+                    progressed = True
 
-        if ready_task is None:
-            if progressed:
-                save_checkpoint()
-                continue
-            # Check for dependency cycle among remaining pending tasks
-            rem = [tid for tid, info in state["tasks"].items() if info["status"] == "pending"]
-            if rem:
-                state["run_status"] = "halted"
-                state["halt_reason"] = f"dependency cycle among: {', '.join(rem)}"
-            else:
-                state["run_status"] = "completed"
-            break
+            # Pick next ready pending task
+            ready_task = None
+            for t in raw_tasks:
+                tid = t["id"]
+                if state["tasks"][tid]["status"] != "pending":
+                    continue
+                deps = t.get("depends_on", [])
+                if all(state["tasks"][d]["status"] == "done" for d in deps):
+                    ready_task = t
+                    break
 
-        tid = ready_task["id"]
-        t0 = time.monotonic()
-        print(f"\n=== [{tid}] starting (out={ready_task.get('out', '-')}) ===", flush=True)
-
-        prompt_text = ready_task.get("prompt", "")
-        if not prompt_text and ready_task.get("prompt_file"):
-            prompt_text = (Path(cwd) / ready_task["prompt_file"]).read_text(encoding="utf-8")
-
-        out_rel = ready_task.get("out", "")
-        out_path = (Path(cwd) / out_rel) if out_rel else None
-        append_mode = bool(ready_task.get("append", False))
-        strip_fences = bool(ready_task.get("strip_fences", True))
-        system_msg = ready_task.get("system", default_system)
-        effort = ready_task.get("effort", "none")
-        max_tokens = int(ready_task.get("max_tokens", 512))
-        temp = float(ready_task.get("temp", 0.0))
-        seed = int(ready_task.get("seed", 42))
-        timeout_s = int(ready_task.get("timeout_s", 300))
-        verify_cmd = ready_task.get("verify_cmd", default_verify)
-        verify_env = ready_task.get("verify_env")
-        verify_timeout = int(ready_task.get("verify_timeout_s", default_verify_timeout))
-        pre_mem = ready_task.get("pre_verify_memory", default_pre_mem)
-        shrink_mb = int(ready_task.get("pre_verify_shrink_mb", default_shrink_mb))
-        max_retries = int(ready_task.get("max_retries", default_retries))
-
-        # Snapshot existing file for clean quarantine rollback on failure
-        had_backup = False
-        backup_bytes: bytes | None = None
-        if out_path is not None and out_path.exists():
-            had_backup = True
-            backup_bytes = out_path.read_bytes()
-
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": prompt_text},
-        ]
-
-        succeeded = False
-        last_err = ""
-        attempts = 0
-        for attempt in range(1, max_retries + 2):
-            attempts = attempt
-            try:
-                raw_out, meta = call_inkling_chat(
-                    base_url=base_url,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    effort=effort,
-                    temp=temp,
-                    seed=seed,
-                    timeout_s=timeout_s,
-                )
-            except Exception as e:
-                last_err = f"inkling request failed on attempt {attempt}: {e}"
-                print(f"[{tid}] {last_err}", file=sys.stderr, flush=True)
-                break
-
-            rendered = strip_markdown_fences(raw_out) if strip_fences else raw_out
-            if rendered and not rendered.endswith("\n"):
-                rendered += "\n"
-
-            if out_path is not None:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                if append_mode:
-                    base_content = backup_bytes.decode("utf-8", errors="replace") if had_backup and backup_bytes else ""
-                    out_path.write_text(base_content + rendered, encoding="utf-8")
+            if ready_task is None:
+                if progressed:
+                    save_checkpoint()
+                    continue
+                # Check for dependency cycle among remaining pending tasks
+                rem = [tid for tid, info in state["tasks"].items() if info["status"] == "pending"]
+                if rem:
+                    state["run_status"] = "halted"
+                    state["halt_reason"] = f"dependency cycle among: {', '.join(rem)}"
                 else:
-                    out_path.write_text(rendered, encoding="utf-8")
-
-            tm = meta.get("timings", {})
-            print(
-                f"[{tid}] attempt {attempt} generated ({tm.get('tok_per_s', 0.0):.1f} tok/s, "
-                f"prefix_cached={tm.get('prefix_cached')})",
-                flush=True,
-            )
-
-            if not verify_cmd:
-                succeeded = True
+                    state["run_status"] = "completed"
                 break
 
-            if pre_mem in ("shrink", "unload"):
-                apply_memory_policy(base_url, pre_mem, shrink_mb)
+            tid = ready_task["id"]
+            t0 = time.monotonic()
+            print(f"\n=== [{tid}] starting (out={ready_task.get('out', '-')}) ===", flush=True)
 
-            ok, v_out = run_verify(verify_cmd, cwd, verify_env, verify_timeout)
-            if ok:
-                succeeded = True
-                print(f"[{tid}] verify PASSED", flush=True)
-                break
+            prompt_text = ready_task.get("prompt", "")
+            if not prompt_text and ready_task.get("prompt_file"):
+                prompt_text = (Path(cwd) / ready_task["prompt_file"]).read_text(encoding="utf-8")
 
-            last_err = v_out
-            print(f"[{tid}] verify FAILED on attempt {attempt}", flush=True)
-            if attempt <= max_retries:
-                # Multi-turn repair leveraging Inkling's LCP prefix cache
-                messages.append({"role": "assistant", "content": raw_out})
-                messages.append(
+            out_rel = ready_task.get("out", "")
+            out_path = (Path(cwd) / out_rel) if out_rel else None
+            append_mode = bool(ready_task.get("append", False))
+            strip_fences = bool(ready_task.get("strip_fences", True))
+            system_msg = ready_task.get("system", default_system)
+            effort = ready_task.get("effort", "none")
+            max_tokens = int(ready_task.get("max_tokens", 512))
+            temp = float(ready_task.get("temp", 0.0))
+            seed = int(ready_task.get("seed", 42))
+            timeout_s = int(ready_task.get("timeout_s", 300))
+            verify_cmd = ready_task.get("verify_cmd", default_verify)
+            verify_env = ready_task.get("verify_env")
+            verify_timeout = int(ready_task.get("verify_timeout_s", default_verify_timeout))
+            pre_mem = ready_task.get("pre_verify_memory", default_pre_mem)
+            shrink_mb = int(ready_task.get("pre_verify_shrink_mb", default_shrink_mb))
+            max_retries = int(ready_task.get("max_retries", default_retries))
+
+            # Snapshot existing file for clean quarantine rollback on failure
+            had_backup = False
+            backup_bytes: bytes | None = None
+            if out_path is not None and out_path.exists():
+                had_backup = True
+                backup_bytes = out_path.read_bytes()
+
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": prompt_text},
+            ]
+
+            succeeded = False
+            last_err = ""
+            attempts = 0
+            try:
+                for attempt in range(1, max_retries + 2):
+                    attempts = attempt
+                    try:
+                        raw_out, meta = monitored_chat(
+                            check,
+                            base_url=base_url,
+                            messages=messages,
+                            max_tokens=max_tokens,
+                            effort=effort,
+                            temp=temp,
+                            seed=seed,
+                            timeout_s=timeout_s,
+                        )
+                    except HealthStop:
+                        raise
+                    except Exception as e:
+                        last_err = f"inkling request failed on attempt {attempt}: {e}"
+                        print(f"[{tid}] {last_err}", file=sys.stderr, flush=True)
+                        break
+
+                    rendered = strip_markdown_fences(raw_out) if strip_fences else raw_out
+                    if rendered and not rendered.endswith("\n"):
+                        rendered += "\n"
+
+                    if out_path is not None:
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        if append_mode:
+                            base_content = backup_bytes.decode("utf-8", errors="replace") if had_backup and backup_bytes else ""
+                            out_path.write_text(base_content + rendered, encoding="utf-8")
+                        else:
+                            out_path.write_text(rendered, encoding="utf-8")
+
+                    tm = meta.get("timings", {})
+                    print(
+                        f"[{tid}] attempt {attempt} generated ({tm.get('tok_per_s', 0.0):.1f} tok/s, "
+                        f"prefix_cached={tm.get('prefix_cached')})",
+                        flush=True,
+                    )
+
+                    if not verify_cmd:
+                        succeeded = True
+                        break
+
+                    apply_memory_policy(base_url, pre_mem, shrink_mb)
+
+                    ok, v_out = run_verify(verify_cmd, cwd, verify_env, verify_timeout, check)
+                    check()
+                    if ok:
+                        succeeded = True
+                        print(f"[{tid}] verify PASSED", flush=True)
+                        break
+
+                    last_err = v_out
+                    print(f"[{tid}] verify FAILED on attempt {attempt}", flush=True)
+                    if attempt <= max_retries:
+                        # Multi-turn repair leveraging Inkling's LCP prefix cache
+                        messages.append({"role": "assistant", "content": raw_out})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Verification command `{verify_cmd}` failed with:\n\n"
+                                    f"{truncate_log(v_out, 2500)}\n\n"
+                                    "Fix the code and output ONLY the complete corrected replacement with no prose or markdown fences."
+                                ),
+                            }
+                        )
+
+            except HealthStop:
+                if out_path is not None:
+                    if had_backup:
+                        out_path.write_bytes(backup_bytes)
+                    else:
+                        out_path.unlink(missing_ok=True)
+                raise
+
+            if succeeded:
+                state["tasks"][tid].update(
                     {
-                        "role": "user",
-                        "content": (
-                            f"Verification command `{verify_cmd}` failed with:\n\n"
-                            f"{truncate_log(v_out, 2500)}\n\n"
-                            "Fix the code and output ONLY the complete corrected replacement with no prose or markdown fences."
-                        ),
+                        "status": "done",
+                        "attempts": attempts,
+                        "elapsed_s": time.monotonic() - t0,
+                        "note": "verified" if verify_cmd else "generated (no verify_cmd)",
+                    }
+                )
+            else:
+                # Quarantine: restore exact original file state so repo stays clean
+                if out_path is not None:
+                    if had_backup and backup_bytes is not None:
+                        out_path.write_bytes(backup_bytes)
+                    elif out_path.exists():
+                        out_path.unlink()
+                state["tasks"][tid].update(
+                    {
+                        "status": "blocked",
+                        "attempts": attempts,
+                        "elapsed_s": time.monotonic() - t0,
+                        "note": "quarantined after failed verification",
+                        "last_error": last_err,
                     }
                 )
 
-        if succeeded:
-            state["tasks"][tid].update(
-                {
-                    "status": "done",
-                    "attempts": attempts,
-                    "elapsed_s": time.monotonic() - t0,
-                    "note": "verified" if verify_cmd else "generated (no verify_cmd)",
-                }
-            )
-        else:
-            # Quarantine: restore exact original file state so repo stays clean
-            if out_path is not None:
-                if had_backup and backup_bytes is not None:
-                    out_path.write_bytes(backup_bytes)
-                elif out_path.exists():
-                    out_path.unlink()
-            state["tasks"][tid].update(
-                {
-                    "status": "blocked",
-                    "attempts": attempts,
-                    "elapsed_s": time.monotonic() - t0,
-                    "note": "quarantined after failed verification",
-                    "last_error": last_err,
-                }
-            )
-
-        # Hardware health watchdog after each task
-        try:
-            h = http_json(f"{base_url}/health", method="GET", timeout=15)
-            p_mb = int(h.get("phys_mb", 0))
-            press = int(h.get("vm_pressure", 1))
-            state["peak_phys_mb"] = max(state["peak_phys_mb"], p_mb)
-            state["peak_pressure"] = max(state["peak_pressure"], press)
-            cur_swap = get_swap_used_mb()
-            swap_delta = (
-                (cur_swap - state["swap_start_mb"])
-                if (cur_swap is not None and state["swap_start_mb"] is not None)
-                else 0.0
-            )
-            print(
-                f"[watchdog] phys={p_mb}MB pressure={press} chunks={h.get('metal_arena_chunks')} "
-                f"swap_delta={swap_delta:+.1f}MB",
-                flush=True,
-            )
-            if press >= 4 or (max_swap_growth > 0 and swap_delta > max_swap_growth):
-                state["run_status"] = "halted_health"
-                state["halt_reason"] = (
-                    f"safety halt: vm_pressure={press}, swap_delta={swap_delta:+.1f}MB "
-                    f"(limit {max_swap_growth:.0f}MB)"
-                )
-                print(f"[watchdog] {state['halt_reason']} — unloading Metal buffers", file=sys.stderr, flush=True)
-                apply_memory_policy(base_url, "unload", 0)
-                save_checkpoint()
-                return 3
-            if press == 2:
-                print("[watchdog] yellow pressure (2) — shrinking cache to 1536 MB and cooling down 10s", flush=True)
+            check()
+            try:
+                h = http_json(f"{base_url}/health", timeout=15)
+            except Exception as exc:
+                raise HealthStop(f"daemon health unavailable: {exc}") from exc
+            state["peak_phys_mb"] = max(state["peak_phys_mb"], int(h["phys_mb"]))
+            if state["last_pressure"] == 2:
                 apply_memory_policy(base_url, "shrink", 1536)
                 time.sleep(10)
-        except Exception as e:
-            print(f"[watchdog] warning: health poll failed: {e}", file=sys.stderr)
+                check()
 
-        save_checkpoint()
+            save_checkpoint()
 
-    # Optional final end-to-end verification gate
-    final_cmd = spec.get("final_verify_cmd", "")
-    if final_cmd and state["run_status"] == "completed":
-        final_mem = spec.get("final_verify_memory", "shrink")
-        if final_mem in ("shrink", "unload"):
+        # Optional final end-to-end verification gate
+        final_cmd = spec.get("final_verify_cmd", "")
+        if final_cmd and state["run_status"] == "completed":
+            final_mem = spec.get("final_verify_memory", "shrink")
             apply_memory_policy(base_url, final_mem, default_shrink_mb)
-        ok, fout = run_verify(
-            final_cmd,
-            cwd,
-            spec.get("final_verify_env"),
-            int(spec.get("final_verify_timeout_s", 300)),
-        )
-        state["final_verify"] = {"cmd": final_cmd, "passed": ok, "output": fout}
-        print(f"\n=== final_verify_cmd ({final_cmd}): {'PASSED' if ok else 'FAILED'} ===", flush=True)
+            ok, fout = run_verify(
+                final_cmd,
+                cwd,
+                spec.get("final_verify_env"),
+                int(spec.get("final_verify_timeout_s", 300)),
+                check,
+            )
+            if not ok:
+                state["run_status"] = "failed_final_verify"
+            state["final_verify"] = {"cmd": final_cmd, "passed": ok, "output": fout}
+            print(f"\n=== final_verify_cmd ({final_cmd}): {'PASSED' if ok else 'FAILED'} ===", flush=True)
 
-    if unload_on_finish:
-        apply_memory_policy(base_url, "unload", 0)
+        check()
+        if unload_on_finish:
+            apply_memory_policy(base_url, "unload", 0)
+            finish_unload_confirmed = True
+
+        check()
+    except HealthStop as exc:
+        if state["run_status"] != "failed_final_verify":
+            state["run_status"] = "halted_health"
+        state["halt_reason"] = str(exc)
+        print(f"[watchdog] {exc}", file=sys.stderr, flush=True)
+        save_checkpoint()
+        if not finish_unload_confirmed:
+            try:
+                apply_memory_policy(base_url, "unload", 0)
+            except HealthStop as cleanup:
+                state["halt_reason"] += f"; cleanup: {cleanup}"
+                print(f"[watchdog] {cleanup}", file=sys.stderr, flush=True)
+                save_checkpoint()
+        return 3
 
     save_checkpoint()
     print(f"\nReport written to {report_path}", flush=True)

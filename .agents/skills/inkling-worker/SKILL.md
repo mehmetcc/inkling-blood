@@ -187,7 +187,7 @@ Minimal `tasks.json` example:
 ```
 
 ### Phase 2 — Offline Overnight Execution (Local Mac, 0 Cloud Tokens)
-Validate the DAG first (`--dry-run`), then run it locally against `inkling serve` (`--expert-cache-mb 0` so elastic resizing is active):
+The Gemini install on this Mac links the skill and queue runner to the repository versions. Validate the DAG first (`--dry-run`), then run it locally against `inkling serve` (`--expert-cache-mb 0` so elastic resizing is active):
 
 ```bash
 python3 ~/.gemini/config/skills/inkling-worker/scripts/run_queue.py tasks.json --dry-run
@@ -198,5 +198,6 @@ python3 ~/.gemini/config/skills/inkling-worker/scripts/run_queue.py tasks.json -
 
 What `run_queue.py` guarantees automatically:
 - **Clean quarantine:** if a task fails `1 + max_retries` attempts, the runner restores the exact previous file (or deletes a newly created broken file), marks it `blocked` with the full error log, skips transitive dependents, and keeps executing independent tasks.
-- **Hardware safety watchdog:** monitors `/health` (`vm_pressure`, `phys_mb`, `metal_arena_chunks`) and `sysctl vm.swapusage` after every task; shrinks & cools down on yellow pressure (`2`), and halts + calls `POST /admin/unload` on red pressure (`4`) or swap growth exceeding `max_swap_growth_mb`.
-- **Morning handoff (`tasks.json.report.md`):** summarizes passed/blocked/skipped tasks, exact failure logs, peak `phys_mb`, and swap delta so the planner only spends a few minutes in the morning finishing any blocked items or integration glue.
+- **Hardware watchdog.** The runner samples local macOS pressure, net swap usage, and cumulative swap-outs at startup, during generation and verification (including the final gate), and at phase boundaries. During active work it polls about every two seconds. Red pressure, unavailable host telemetry, or either swap measure exceeding `max_swap_growth_mb` halts the invocation. The default limit is 512 MiB. Zero permits zero growth. Swap counters are system-wide and each explicit resume starts a fresh measurement interval.
+- **Build memory policy.** Choose `unload` for heavy native builds, including `final_verify_memory`. The runner requires the daemon to confirm the requested memory state before launching the command. A health stop terminates the active verifier process group and requests daemon unload. The runner saves a health halt before contacting the daemon for cleanup. A busy daemon can finish its current decode before processing unload. A shrink target of zero selects the model’s one-expert floor on daemons that report byte-accurate cache sizes. Use `--resume` after resolving the reported issue.
+- **Morning handoff (`tasks.json.report.md`).** Inspect the halt reason, final verification result, sampled pressure, cumulative swap-outs, and net swap delta. The daemon footprint is sampled between tasks. Swap-out volume measures system paging and excludes ordinary compiler and filesystem writes.
