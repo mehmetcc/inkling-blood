@@ -161,6 +161,31 @@ class WatchdogTests(unittest.TestCase):
             self.assertFalse((d / "leaked").exists())
             self.assertIn("pressure=4 during final gate", (d / "tasks.json.report.md").read_text())
 
+    def test_auto_profile_selects_memory_policy_and_env_by_command(self):
+        mem, env, prof = runner.resolve_verify_policy("cargo test --quiet", "auto", None, None)
+        self.assertEqual((mem, prof), ("unload", "heavy"))
+        self.assertEqual(env["CARGO_BUILD_JOBS"], "2")
+
+        mem, env, prof = runner.resolve_verify_policy("blood build inkling.main -o ./inkling", "auto", None, None)
+        self.assertEqual((mem, prof), ("unload", "heavy"))
+
+        mem, env, prof = runner.resolve_verify_policy("npm run build", "auto", None, None)
+        self.assertEqual((mem, prof), ("shrink", "medium"))
+        self.assertEqual(env["NODE_OPTIONS"], "--max-old-space-size=1024")
+
+        mem, env, prof = runner.resolve_verify_policy("npm run build", "auto", None, None, is_final=True)
+        self.assertEqual((mem, prof), ("unload", "medium"))
+
+        mem, env, prof = runner.resolve_verify_policy("pytest -q && npx tsc --noEmit", "auto", None, None)
+        self.assertEqual((mem, prof, env), ("keep", "light", {}))
+
+        # Explicit overrides always win over auto/profile
+        mem, env, prof = runner.resolve_verify_policy(
+            "cargo test", "auto", "shrink", {"CARGO_BUILD_JOBS": "1"}
+        )
+        self.assertEqual((mem, prof), ("shrink", "heavy"))
+        self.assertEqual(env["CARGO_BUILD_JOBS"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

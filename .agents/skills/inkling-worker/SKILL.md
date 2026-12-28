@@ -147,11 +147,11 @@ For large milestones or overnight runs where preserving cloud 5h quota matters, 
    - **Keep in planner / morning review:** novel algorithms, deep systems internals (e.g. custom storage engines), security/crypto, and tricky cross-file integration glue.
 3. **Write a stack-agnostic `tasks.json` queue** tailored to the project's actual toolchain and memory profile:
    - Each task specifies `id`, optional `depends_on`, `prompt` (or `prompt_file`), `out` (and optional `append` / `strip_fences`), `verify_cmd`, `max_tokens`, `effort`, and `max_retries` (default `1`).
-   - **Choose `pre_verify_memory` and `verify_env` appropriately for each command** instead of hardcoding one rule:
-     - `"keep"` (default): lightweight checks (`pytest`, `ruff`, `tsc --noEmit`, `go test` on small packages) that fit comfortably inside the guardian's `1.25 GB` OS margin.
-     - `"shrink"` (`pre_verify_shrink_mb`, e.g. `1024`): medium-to-heavy compilers/bundlers (`vitest`, `vite build`, `blood build`, `cargo check`) — calls `POST /admin/shrink` right before verification and lets the elastic guardian re-expand on the next task.
-     - `"unload"`: very heavy builds (`cargo test --release`, large `next build`, C++/LLVM links, Docker) — calls `POST /admin/unload` before verification so the build gets the full 16 GB.
-     - Cap parallel compiler memory via `verify_env` when appropriate (e.g. `NODE_OPTIONS=--max-old-space-size=1024`, `CARGO_BUILD_JOBS=2`).
+   - **Automatic build-memory mode (`--profile auto|light|medium|heavy`, default `auto`):** `run_queue.py` inspects each task's `verify_cmd` automatically (explicit `pre_verify_memory` / `verify_env` always override):
+     - **`heavy`** (`cargo`, `rustc`, `blood`, `cmake`, `clang++`, `gcc`, `swift`, `zig`, `make`, `docker`): `pre_verify_memory = "unload"`, `final_verify_memory = "unload"`, plus `CARGO_BUILD_JOBS=2`, `CMAKE_BUILD_PARALLEL_LEVEL=2`, `MAKEFLAGS=-j2`.
+     - **`medium`** (`vitest`, `jest`, `vite`, `webpack`, `next`, `npm/pnpm/yarn/bun build`): `pre_verify_memory = "shrink"` (`1024 MB`), `final_verify_memory = "unload"`, plus `NODE_OPTIONS=--max-old-space-size=1024`.
+     - **`light`** (`pytest`, `ruff`, `tsc --noEmit`, `go test`, plain scripts): `pre_verify_memory = "keep"`, `final_verify_memory = "shrink"` (`1024 MB`).
+     - A harness or queue can force a mode with `--profile light|medium|heavy` (or `"profile"` in `tasks.json`), and `--dry-run` prints the exact resolved `mode->memory` + injected env vars for every task before running.
 
 Minimal `tasks.json` example:
 ```json

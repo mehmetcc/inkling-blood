@@ -107,6 +107,52 @@ class HealthStop(Exception):
 
 POLL_SECONDS = 2
 
+HEAVY_CMD_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:cargo|rustc|blood|cmake|clang(?:\+\+)?|gcc|g\+\+|swift|zig|ninja|make|docker)\b"
+)
+MEDIUM_CMD_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:vitest|jest|vite|webpack|esbuild|rollup|next)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b"
+)
+
+
+def infer_command_profile(cmd: str) -> str:
+    if not cmd:
+        return "light"
+    if HEAVY_CMD_RE.search(cmd):
+        return "heavy"
+    if MEDIUM_CMD_RE.search(cmd):
+        return "medium"
+    return "light"
+
+
+def resolve_verify_policy(
+    cmd: str,
+    profile: str,
+    explicit_memory: str | None,
+    explicit_env: dict[str, str] | None,
+    is_final: bool = False,
+) -> tuple[str, dict[str, str], str]:
+    eff_profile = infer_command_profile(cmd) if profile == "auto" else profile
+    if eff_profile not in ("light", "medium", "heavy"):
+        raise ValueError(f"unknown profile {eff_profile!r} (expected auto|light|medium|heavy)")
+    if explicit_memory:
+        mem = explicit_memory
+    elif eff_profile == "heavy":
+        mem = "unload"
+    elif eff_profile == "medium":
+        mem = "unload" if is_final else "shrink"
+    else:
+        mem = "shrink" if is_final else "keep"
+
+    env: dict[str, str] = {}
+    if eff_profile == "heavy":
+        env.update({"CARGO_BUILD_JOBS": "2", "CMAKE_BUILD_PARALLEL_LEVEL": "2", "MAKEFLAGS": "-j2"})
+    elif eff_profile == "medium":
+        env["NODE_OPTIONS"] = "--max-old-space-size=1024"
+    if explicit_env:
+        env.update({k: str(v) for k, v in explicit_env.items()})
+    return mem, env, eff_profile
+
 
 def sample_host(state: dict, limit_mb: float) -> None:
     try:
@@ -294,6 +340,7 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true", help="Resume from existing <queue>.state.json (skipping done tasks)")
     ap.add_argument("--base-url", default="", help="Override inkling serve URL (default from queue or http://127.0.0.1:8080)")
     ap.add_argument("--max-swap-growth-mb", type=float, default=None, help="Maximum net swap growth or cumulative swap-outs in MiB per invocation (0 allows no growth)")
+    ap.add_argument("--profile", choices=("auto", "light", "medium", "heavy"), default=None, help="Build memory profile (auto inspects verify_cmd; explicit pre_verify_memory still overrides)")
     ap.add_argument("--dry-run", action="store_true", help="Validate queue DAG and print execution order without running")
     args = ap.parse_args()
 
@@ -306,7 +353,10 @@ def main() -> int:
     default_retries = int(spec.get("max_retries", 1))
     default_verify = spec.get("default_verify_cmd", "")
     default_verify_timeout = int(spec.get("verify_timeout_s", 180))
-    default_pre_mem = spec.get("pre_verify_memory", "keep")
+    queue_profile = args.profile or spec.get("profile", "auto")
+    if queue_profile not in ("auto", "light", "medium", "heavy"):
+        ap.error(f"invalid profile {queue_profile!r} (expected auto|light|medium|heavy)")
+    default_pre_mem = spec.get("pre_verify_memory")
     default_shrink_mb = int(spec.get("pre_verify_shrink_mb", 1024))
     max_swap_growth = (
         args.max_swap_growth_mb
@@ -336,11 +386,29 @@ def main() -> int:
                 return 2
 
     if args.dry_run:
-        print(f"Queue valid: {len(raw_tasks)} tasks | cwd={cwd} | base_url={base_url}")
+        print(f"Queue valid: {len(raw_tasks)} tasks | profile={queue_profile} | cwd={cwd} | base_url={base_url}")
         for t in raw_tasks:
             deps = ",".join(t.get("depends_on", [])) or "-"
-            pm = t.get("pre_verify_memory", default_pre_mem)
-            print(f"  - {t['id']} (deps={deps}, out={t.get('out', '-')}, pre_verify_memory={pm})")
+            vcmd = t.get("verify_cmd", default_verify)
+            pm, penv, ep = resolve_verify_policy(
+                vcmd,
+                t.get("profile", queue_profile),
+                t.get("pre_verify_memory", default_pre_mem),
+                t.get("verify_env"),
+                is_final=False,
+            )
+            env_tag = f", env={','.join(sorted(penv))}" if penv else ""
+            print(f"  - {t['id']} (deps={deps}, out={t.get('out', '-')}, mode={ep}->{pm}{env_tag})")
+        if spec.get("final_verify_cmd"):
+            fm, fenv, fp = resolve_verify_policy(
+                spec["final_verify_cmd"],
+                queue_profile,
+                spec.get("final_verify_memory"),
+                spec.get("final_verify_env"),
+                is_final=True,
+            )
+            fenv_tag = f", env={','.join(sorted(fenv))}" if fenv else ""
+            print(f"  - [final_verify_cmd] (mode={fp}->{fm}{fenv_tag})")
         return 0
 
     state_path = queue_path.with_suffix(queue_path.suffix + ".state.json")
@@ -451,9 +519,14 @@ def main() -> int:
             seed = int(ready_task.get("seed", 42))
             timeout_s = int(ready_task.get("timeout_s", 300))
             verify_cmd = ready_task.get("verify_cmd", default_verify)
-            verify_env = ready_task.get("verify_env")
             verify_timeout = int(ready_task.get("verify_timeout_s", default_verify_timeout))
-            pre_mem = ready_task.get("pre_verify_memory", default_pre_mem)
+            pre_mem, verify_env, _ = resolve_verify_policy(
+                verify_cmd,
+                ready_task.get("profile", queue_profile),
+                ready_task.get("pre_verify_memory", default_pre_mem),
+                ready_task.get("verify_env"),
+                is_final=False,
+            )
             shrink_mb = int(ready_task.get("pre_verify_shrink_mb", default_shrink_mb))
             max_retries = int(ready_task.get("max_retries", default_retries))
 
@@ -591,12 +664,18 @@ def main() -> int:
         # Optional final end-to-end verification gate
         final_cmd = spec.get("final_verify_cmd", "")
         if final_cmd and state["run_status"] == "completed":
-            final_mem = spec.get("final_verify_memory", "shrink")
+            final_mem, final_env, _ = resolve_verify_policy(
+                final_cmd,
+                queue_profile,
+                spec.get("final_verify_memory"),
+                spec.get("final_verify_env"),
+                is_final=True,
+            )
             apply_memory_policy(base_url, final_mem, default_shrink_mb)
             ok, fout = run_verify(
                 final_cmd,
                 cwd,
-                spec.get("final_verify_env"),
+                final_env,
                 int(spec.get("final_verify_timeout_s", 300)),
                 check,
             )
