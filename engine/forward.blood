@@ -148,7 +148,7 @@ pub fn scratch_new(cfg: InklingConfig, max_ctx: u64) -> ScratchBuffers {
         prev_out: zeros_f32(d),
         qkv_x: zeros_f32(d * 3),
         batch_out: zeros_f32(n_q * 2 + n_kv * 2 + cfg.n_relative * cfg.n_head + cfg.n_head + max_taps * 2),
-        prof_ns: make_zero_u64s(6),
+        prof_ns: make_zero_u64s(8),
     }
 }
 
@@ -557,7 +557,11 @@ fn run_layer(
     for i in 0..n_q {
         sc.attn_out[i] = sc.attn_out[i] * sigmoid_f32(sc.gate_vec[i])
     }
+    let t_wo0 = std.perf.now_ns()
+    sc.prof_ns[2] = sc.prof_ns[2] + (t_wo0 - t_s2)
     dispatch_matvec_h(backend, l.wo.ty, l.wo.mtl_handle, l.wo.data, 0, d, n_q, sc.attn_out, mut sc.o_proj)
+    let t_wo1 = std.perf.now_ns()
+    sc.prof_ns[6] = sc.prof_ns[6] + (t_wo1 - t_wo0)
     let ap_off = kv.conv_offset(il, 2 * n_kv)
     if use_accel {
         MetalHost.accel_short_conv(sc.o_proj, l.attn_post_conv, mut kv.conv_state, ap_off, empty_f32, n_conv, 0, mut sc.attn_post)
@@ -565,7 +569,7 @@ fn run_layer(
         causal_short_conv_step(sc.o_proj, l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
     }
     let t_s3 = std.perf.now_ns()
-    sc.prof_ns[2] = sc.prof_ns[2] + (t_s3 - t_s2)
+    sc.prof_ns[2] = sc.prof_ns[2] + (t_s3 - t_wo1)
 
     // Block AttnRes boundary: push inpSA to blocks at `ip % block_size == 0`
     let next_n_blocks = n_blocks
@@ -651,34 +655,168 @@ fn run_layer(
     sc.prof_ns[0] = sc.prof_ns[0] + (t_s4 - t_s3)
 
     // Stream & evaluate active experts via ExpertCache.
-    // On Metal with room for all top-k slabs simultaneously, parallel-pread any misses
-    // directly into recycled MTLBuffers and fuse all active experts into ONE MTLCommandBuffer!
+    // On Metal with `nocache_fd >= 0` and mixed hits+misses, overlap GPU execution of HIT
+    // experts with parallel NVMe `pread` of MISS experts (all HIT slabs pinned via `pin_tick`)!
     let desc = model.expert_descs[ip]
     let fused_done = false
     if backend == BackendKind.Metal
         && cfg.n_expert_used > 0
         && cfg.n_expert_used <= 16
         && ec.max_bytes >= cfg.n_expert_used * ec.min_slab_bytes {
-        let all_mtl = ec.ensure_experts_metal_batch(fd, ip, sc.sel_ids, mut sc.moe_gu_handles, mut sc.moe_dn_handles)?
-        let t_s5 = std.perf.now_ns()
-        sc.prof_ns[3] = sc.prof_ns[3] + (t_s5 - t_s4)
-        if all_mtl {
-            fused_done = metal_moe_layer(
-                desc.gate_up_ty,
-                desc.down_ty,
-                sc.moe_gu_handles,
-                sc.moe_dn_handles,
-                sc.moe_gu_scales,
-                sc.moe_eff_w,
-                sc.ffn_normed,
-                mut sc.moe_accum,
-                n_ff,
-                d,
-                cfg.situ_beta,
-                cfg.situ_linear_beta,
-            )
-            let t_s6 = std.perf.now_ns()
-            sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_s5)
+        let can_overlap = ec.use_metal
+            && ec.nocache_fd >= 0
+            && metal_ty_code(desc.gate_up_ty).is_some()
+            && metal_ty_code(desc.down_ty).is_some()
+        if can_overlap {
+            let pin_tick = ec.clock + 1
+            let hit_gu: [u64; 16] = [0; 16]
+            let hit_dn: [u64; 16] = [0; 16]
+            let hit_gs: [f32; 16] = [0.0; 16]
+            let hit_w: [f32; 16] = [0.0; 16]
+            let miss_eids: [u64; 16] = [0; 16]
+            let miss_gu: [u64; 16] = [0; 16]
+            let miss_dn: [u64; 16] = [0; 16]
+            let miss_gs: [f32; 16] = [0.0; 16]
+            let miss_w: [f32; 16] = [0.0; 16]
+            let n_hit: u64 = 0
+            let n_miss: u64 = 0
+            for k in 0..cfg.n_expert_used {
+                ec.clock += 1
+                let tick = ec.clock
+                let eid = sc.sel_ids[k]
+                let key = expert_key(ip, eid)
+                if ec.key_to_idx.lookup(key) is .Some(existing_idx) {
+                    ec.slabs[existing_idx].last_used = tick
+                    ec.slabs[existing_idx].use_count += 1
+                    ec.hits += 1
+                    hit_gu[n_hit] = ec.slabs[existing_idx].gate_up_mtl
+                    hit_dn[n_hit] = ec.slabs[existing_idx].down_mtl
+                    hit_gs[n_hit] = sc.moe_gu_scales[k]
+                    hit_w[n_hit] = sc.moe_eff_w[k]
+                    n_hit += 1
+                } else {
+                    miss_eids[n_miss] = eid
+                    miss_gs[n_miss] = sc.moe_gu_scales[k]
+                    miss_w[n_miss] = sc.moe_eff_w[k]
+                    n_miss += 1
+                }
+            }
+            if n_miss == 0 {
+                let t_s5 = std.perf.now_ns()
+                sc.prof_ns[3] = sc.prof_ns[3] + (t_s5 - t_s4)
+                fused_done = metal_moe_layer(
+                    desc.gate_up_ty,
+                    desc.down_ty,
+                    hit_gu[0..n_hit],
+                    hit_dn[0..n_hit],
+                    hit_gs[0..n_hit],
+                    hit_w[0..n_hit],
+                    sc.ffn_normed,
+                    mut sc.moe_accum,
+                    n_ff,
+                    d,
+                    cfg.situ_beta,
+                    cfg.situ_linear_beta,
+                )
+                let t_s6 = std.perf.now_ns()
+                sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_s5)
+            } else if n_hit == 0 {
+                let loaded = ec.load_misses_pinned(ip, miss_eids[0..n_miss], pin_tick, mut miss_gu, mut miss_dn)
+                let t_s5 = std.perf.now_ns()
+                sc.prof_ns[3] = sc.prof_ns[3] + (t_s5 - t_s4)
+                if loaded {
+                    fused_done = metal_moe_layer(
+                        desc.gate_up_ty,
+                        desc.down_ty,
+                        miss_gu[0..n_miss],
+                        miss_dn[0..n_miss],
+                        miss_gs[0..n_miss],
+                        miss_w[0..n_miss],
+                        sc.ffn_normed,
+                        mut sc.moe_accum,
+                        n_ff,
+                        d,
+                        cfg.situ_beta,
+                        cfg.situ_linear_beta,
+                    )
+                    let t_s6 = std.perf.now_ns()
+                    sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_s5)
+                }
+            } else {
+                // MIXED: kick off HIT experts on Metal GPU asynchronously, then pread MISSES in parallel!
+                let started = metal_moe_begin_async(
+                    desc.gate_up_ty,
+                    desc.down_ty,
+                    hit_gu[0..n_hit],
+                    hit_dn[0..n_hit],
+                    hit_gs[0..n_hit],
+                    hit_w[0..n_hit],
+                    sc.ffn_normed,
+                    n_ff,
+                    d,
+                    cfg.situ_beta,
+                    cfg.situ_linear_beta,
+                )
+                let t_io0 = std.perf.now_ns()
+                let loaded = ec.load_misses_pinned(ip, miss_eids[0..n_miss], pin_tick, mut miss_gu, mut miss_dn)
+                let t_io1 = std.perf.now_ns()
+                sc.prof_ns[3] = sc.prof_ns[3] + (t_io1 - t_io0)
+                if started && loaded {
+                    fused_done = metal_moe_finish(
+                        desc.gate_up_ty,
+                        desc.down_ty,
+                        miss_gu[0..n_miss],
+                        miss_dn[0..n_miss],
+                        miss_gs[0..n_miss],
+                        miss_w[0..n_miss],
+                        mut sc.moe_accum,
+                        n_ff,
+                        d,
+                        cfg.situ_beta,
+                        cfg.situ_linear_beta,
+                    )
+                    let t_s6 = std.perf.now_ns()
+                    sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_io1) + (t_io0 - t_s4)
+                } else if started {
+                    let empty_h: [u64; 0] = []
+                    let empty_f: [f32; 0] = []
+                    let _ = metal_moe_finish(
+                        desc.gate_up_ty,
+                        desc.down_ty,
+                        empty_h,
+                        empty_h,
+                        empty_f,
+                        empty_f,
+                        mut sc.moe_accum,
+                        n_ff,
+                        d,
+                        cfg.situ_beta,
+                        cfg.situ_linear_beta,
+                    )
+                }
+            }
+        } else {
+            let all_mtl = ec.ensure_experts_metal_batch(fd, ip, sc.sel_ids, mut sc.moe_gu_handles, mut sc.moe_dn_handles)?
+            let t_s5 = std.perf.now_ns()
+            sc.prof_ns[3] = sc.prof_ns[3] + (t_s5 - t_s4)
+            if all_mtl {
+                fused_done = metal_moe_layer(
+                    desc.gate_up_ty,
+                    desc.down_ty,
+                    sc.moe_gu_handles,
+                    sc.moe_dn_handles,
+                    sc.moe_gu_scales,
+                    sc.moe_eff_w,
+                    sc.ffn_normed,
+                    mut sc.moe_accum,
+                    n_ff,
+                    d,
+                    cfg.situ_beta,
+                    cfg.situ_linear_beta,
+                )
+                let t_s6 = std.perf.now_ns()
+                sc.prof_ns[4] = sc.prof_ns[4] + (t_s6 - t_s5)
+            }
         }
     }
     if !fused_done {

@@ -130,13 +130,37 @@ pub fn ExpertCache.release_metal(mut cache: ExpertCache) needs { MetalHost } {
     }
 }
 
+/// Pick a victim specifically to drain the highest-index arena chunk first during elastic shrink,
+/// so whole 32 MB MTLBuffer chunks hit `live_slots == 0` and return physical RAM to macOS!
+priv fn pick_shrink_victim(slabs: [ExpertSlab]) -> Option<u64> needs { MetalHost } {
+    if slabs.len() == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_chunk: i32 = -2
+    let best_age: u64 = std.u64.MAX
+    for i in 0..slabs.len() {
+        let s = slabs[i]
+        let c1 = metal_handle_chunk(s.gate_up_mtl)
+        let c2 = metal_handle_chunk(s.down_mtl)
+        let hi_c = if c1 > c2 { c1 } else { c2 }
+        let age = s.last_used + (if s.use_count < 32 { s.use_count } else { 32 }) * 24
+        if hi_c > best_chunk || (hi_c == best_chunk && age < best_age) {
+            best_chunk = hi_c
+            best_age = age
+            best_idx = i
+        }
+    }
+    .Some(best_idx)
+}
+
 /// Resize the cache's byte ceiling dynamically (e.g. from the live macOS VM pressure guardian).
-/// Immediately evicts coldest slabs and releases their Metal buffers if shrinking below `resident_bytes`.
+/// Evicts upper arena chunks first so freed 32 MB chunks return physical RAM to macOS immediately!
 pub fn ExpertCache.resize_budget(mut cache: ExpertCache, new_max_bytes: u64) needs { MetalHost } {
     let eff = if new_max_bytes < cache.min_slab_bytes { cache.min_slab_bytes } else { new_max_bytes }
     cache.max_bytes = eff
     while cache.resident_bytes > cache.max_bytes && cache.slabs.len() > 0 {
-        if pick_victim(cache.slabs, std.u64.MAX, std.u64.MAX) is .Some(vidx) {
+        if pick_shrink_victim(cache.slabs) is .Some(vidx) {
             let _ = evict_index_recycle(mut cache, vidx, 0, 0)
         } else {
             break
@@ -156,14 +180,13 @@ pub fn ExpertCache.stats(cache: ExpertCache) -> ExpertCacheStats {
     }
 }
 
+/// Unified LFU-LRU victim selection: because loop-core layers `[6..18)` execute 3x per token,
+/// their `use_count` naturally grows 3x faster than prelude/postlude layers without needing
+/// an unconditional hard wall that starves hot prelude/postlude experts!
 fn pick_victim(slabs: [ExpertSlab], protect_key: u64, protect_since_tick: u64) -> Option<u64> {
     if slabs.len() == 0 {
         return .None
     }
-    let found_non_core = false
-    let victim_non_core: u64 = 0
-    let best_non_core_age: u64 = std.u64.MAX
-
     let found_any = false
     let victim_any: u64 = 0
     let best_any_age: u64 = std.u64.MAX
@@ -173,12 +196,9 @@ fn pick_victim(slabs: [ExpertSlab], protect_key: u64, protect_since_tick: u64) -
         if s.key == protect_key || s.last_used >= protect_since_tick {
             continue
         }
-        let eff_age = s.last_used + (if s.use_count < 32 { s.use_count } else { 32 }) * 24
-        if !s.is_loop_core && (!found_non_core || eff_age < best_non_core_age) {
-            found_non_core = true
-            victim_non_core = i
-            best_non_core_age = eff_age
-        }
+        let freq = if s.use_count < 64 { s.use_count } else { 64 }
+        let core_tie: u64 = if s.is_loop_core { 64 } else { 0 }
+        let eff_age = s.last_used + freq * 32 + core_tie
         if !found_any || eff_age < best_any_age {
             found_any = true
             victim_any = i
@@ -186,9 +206,7 @@ fn pick_victim(slabs: [ExpertSlab], protect_key: u64, protect_since_tick: u64) -
         }
     }
 
-    if found_non_core {
-        .Some(victim_non_core)
-    } else if found_any {
+    if found_any {
         .Some(victim_any)
     } else {
         .None
@@ -517,6 +535,118 @@ fn ExpertCache.ensure_experts_metal_batch(
         cache.key_to_idx.insert(key, new_idx)
         out_gu[slot] = miss_gu[m]
         out_dn[slot] = miss_dn[m]
+    }
+    true
+}
+
+/// Load ONLY already-identified missing experts for `layer_idx` while keeping every slab
+/// with `last_used >= pin_tick` strictly pinned (safe to call concurrently while Metal GPU
+/// executes the layer's HIT experts!).
+fn ExpertCache.load_misses_pinned(
+    mut cache: ExpertCache,
+    layer_idx: u64,
+    miss_eids: [u64],
+    pin_tick: u64,
+    mut out_gu: [u64],
+    mut out_dn: [u64],
+) -> bool needs { MetalHost } {
+    let n_miss = miss_eids.len()
+    if n_miss == 0 {
+        return true
+    }
+    if n_miss > 16 || !cache.use_metal || cache.nocache_fd < 0 {
+        return false
+    }
+    let desc = cache.layers[layer_idx]
+    let gu_len = desc.gate_up_stride_bytes
+    let dn_len = desc.down_stride_bytes
+    let need_bytes = gu_len + dn_len
+    if need_bytes > cache.max_bytes {
+        return false
+    }
+    let io_h: [u64; 32] = [0; 32]
+    let io_o: [u64; 32] = [0; 32]
+    let io_l: [u64; 32] = [0; 32]
+    let miss_gu: [u64; 16] = [0; 16]
+    let miss_dn: [u64; 16] = [0; 16]
+    let n_io: u64 = 0
+    let pending_bytes: u64 = 0
+
+    for m in 0..n_miss {
+        let eid = miss_eids[m]
+        let key = expert_key(layer_idx, eid)
+        let rec_gu: u64 = 0
+        let rec_dn: u64 = 0
+        while cache.resident_bytes + pending_bytes + need_bytes > cache.max_bytes && cache.slabs.len() > 0 {
+            if pick_victim(cache.slabs, key, pin_tick) is .Some(vidx) {
+                let want_gu: u64 = if rec_gu == 0 { gu_len } else { 0 }
+                let want_dn: u64 = if rec_dn == 0 { dn_len } else { 0 }
+                let (rg, rd) = evict_index_recycle(mut cache, vidx, want_gu, want_dn)
+                if rg != 0 { rec_gu = rg }
+                if rd != 0 { rec_dn = rd }
+            } else {
+                break
+            }
+        }
+        let gu_h = if rec_gu != 0 { rec_gu } else { metal_alloc_buffer(gu_len) }
+        let dn_h = if rec_dn != 0 { rec_dn } else { metal_alloc_buffer(dn_len) }
+        if gu_h == 0 || dn_h == 0 {
+            metal_release_buffer(gu_h)
+            metal_release_buffer(dn_h)
+            for p in 0..m {
+                metal_release_buffer(miss_gu[p])
+                metal_release_buffer(miss_dn[p])
+            }
+            return false
+        }
+        pending_bytes += need_bytes
+        miss_gu[m] = gu_h
+        miss_dn[m] = dn_h
+        io_h[n_io] = gu_h
+        io_o[n_io] = desc.gate_up_abs_off + eid * gu_len
+        io_l[n_io] = gu_len
+        n_io += 1
+        io_h[n_io] = dn_h
+        io_o[n_io] = desc.down_abs_off + eid * dn_len
+        io_l[n_io] = dn_len
+        n_io += 1
+    }
+
+    if !metal_pread_batch(cache.nocache_fd, io_h[0..n_io], io_o[0..n_io], io_l[0..n_io]) {
+        for m in 0..n_miss {
+            metal_release_buffer(miss_gu[m])
+            metal_release_buffer(miss_dn[m])
+        }
+        return false
+    }
+
+    for m in 0..n_miss {
+        let eid = miss_eids[m]
+        let key = expert_key(layer_idx, eid)
+        cache.clock += 1
+        let tick = cache.clock
+        cache.misses += 1
+        cache.bytes_read += need_bytes
+        cache.resident_bytes += need_bytes
+        let new_idx = cache.slabs.len()
+        cache.slabs.push(ExpertSlab {
+            key: key,
+            layer_idx: layer_idx,
+            expert_id: eid,
+            is_loop_core: desc.is_loop_core,
+            gate_up_bytes: [],
+            down_bytes: [],
+            gate_up_mtl: miss_gu[m],
+            down_mtl: miss_dn[m],
+            gate_up_len: gu_len,
+            down_len: dn_len,
+            byte_len: need_bytes,
+            last_used: tick,
+            use_count: 1,
+        })
+        cache.key_to_idx.insert(key, new_idx)
+        out_gu[m] = miss_gu[m]
+        out_dn[m] = miss_dn[m]
     }
     true
 }

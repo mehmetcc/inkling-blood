@@ -253,6 +253,7 @@ fn build_health_json(
     let rec_mb = metal_recommended_max_bytes() / (1024 * 1024)
     let pressure = sys_memory_pressure()
     let live_bufs = metal_live_count()
+    let arena_chunks = metal_arena_chunks()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("status", "ok")
@@ -274,6 +275,7 @@ fn build_health_json(
     w.field_u64("rec_max_mb", rec_mb)
     w.field_u64("vm_pressure", pressure.to_u64())
     w.field_u64("metal_live_bufs", live_bufs)
+    w.field_u64("metal_arena_chunks", arena_chunks)
     if rt_opt is .Some(rt) {
         let st = rt.ec.stats()
         let tot = st.hits + st.misses

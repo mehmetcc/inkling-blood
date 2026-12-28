@@ -5,10 +5,15 @@ extern service MetalHost {
     fn recommended_max_bytes() -> u64 = "inkling_metal_recommended_max_bytes"
     fn live_count() -> u64 = "inkling_metal_live_count"
     fn live_bytes() -> u64 = "inkling_metal_live_bytes"
+    fn arena_chunks() -> u64 = "inkling_metal_arena_chunks"
+    fn handle_chunk(handle: u64) -> i32 = "inkling_metal_handle_chunk"
     fn register_buf(data: [u8]) -> u64 = "inkling_metal_register_buf"
     fn alloc_buf(n_bytes: u64) -> u64 = "inkling_metal_alloc_buf"
     fn release_buf(handle: u64) = "inkling_metal_release_buf"
     fn trim_scratch() = "inkling_metal_trim_scratch"
+    fn reset_prof() = "inkling_metal_reset_prof"
+    fn moe_gpu_hw_ns() -> u64 = "inkling_metal_moe_gpu_hw_ns"
+    fn all_gpu_hw_ns() -> u64 = "inkling_metal_all_gpu_hw_ns"
     fn open_nocache(path: [u8]) -> i32 = "inkling_metal_open_nocache"
     fn close_fd(fd: i32) = "inkling_metal_close_fd"
     fn pread_batch(
@@ -77,6 +82,32 @@ extern service MetalHost {
         situ_beta: f32,
         situ_linear_beta: f32,
     ) -> i32 = "inkling_metal_moe_layer"
+    fn moe_begin_async(
+        gu_ty: u32,
+        dn_ty: u32,
+        gu_handles: [u64],
+        dn_handles: [u64],
+        gu_scales: [f32],
+        weights: [f32],
+        x_data: [f32],
+        n_ff: u32,
+        d: u32,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+    ) -> i32 = "inkling_metal_moe_begin_async"
+    fn moe_finish(
+        gu_ty: u32,
+        dn_ty: u32,
+        gu_handles: [u64],
+        dn_handles: [u64],
+        gu_scales: [f32],
+        weights: [f32],
+        mut out_data: [f32],
+        n_ff: u32,
+        d: u32,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+    ) -> i32 = "inkling_metal_moe_finish"
     fn moe_prefill_batch(
         gu_ty: u32,
         dn_ty: u32,
@@ -239,6 +270,18 @@ pub fn metal_trim_scratch() needs { MetalHost } {
     MetalHost.trim_scratch()
 }
 
+pub fn metal_reset_prof() needs { MetalHost } {
+    MetalHost.reset_prof()
+}
+
+pub fn metal_moe_gpu_hw_ns() -> u64 needs { MetalHost } {
+    MetalHost.moe_gpu_hw_ns()
+}
+
+pub fn metal_all_gpu_hw_ns() -> u64 needs { MetalHost } {
+    MetalHost.all_gpu_hw_ns()
+}
+
 /// Current number of live persistent Metal buffers registered in this process.
 pub fn metal_live_count() -> u64 needs { MetalHost } {
     MetalHost.live_count()
@@ -247,6 +290,16 @@ pub fn metal_live_count() -> u64 needs { MetalHost } {
 /// Current total bytes held in live persistent Metal buffers in this process.
 pub fn metal_live_bytes() -> u64 needs { MetalHost } {
     MetalHost.live_bytes()
+}
+
+/// Current number of live 32 MB chunked arena MTLBuffers backing the expert cache.
+pub fn metal_arena_chunks() -> u64 needs { MetalHost } {
+    MetalHost.arena_chunks()
+}
+
+/// Arena chunk index of a slab handle (`>= 0`) or `-1` if standalone.
+fn metal_handle_chunk(handle: u64) -> i32 needs { MetalHost } {
+    MetalHost.handle_chunk(handle)
 }
 
 /// Run the 4-thread overlapping Metal GEMV hardware concurrency check.
@@ -370,6 +423,74 @@ pub fn metal_moe_layer(
         gu_scales,
         weights,
         x,
+        mut out,
+        n_ff.to_u32(),
+        d.to_u32(),
+        situ_beta,
+        situ_linear_beta,
+    ) == 1
+}
+
+/// Async Phase 1: commit HIT experts non-blockingly so NVMe pread overlaps GPU compute!
+pub fn metal_moe_begin_async(
+    gu_ty: GgmlType,
+    dn_ty: GgmlType,
+    gu_handles: [u64],
+    dn_handles: [u64],
+    gu_scales: [f32],
+    weights: [f32],
+    x: [f32],
+    n_ff: u64,
+    d: u64,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) -> bool needs { MetalHost } {
+    let .Some(gu_code) = metal_ty_code(gu_ty) else { return false }
+    let .Some(dn_code) = metal_ty_code(dn_ty) else { return false }
+    if (d % ggml_block_size(gu_ty)) != 0 || (n_ff % ggml_block_size(dn_ty)) != 0 {
+        return false
+    }
+    MetalHost.moe_begin_async(
+        gu_code,
+        dn_code,
+        gu_handles,
+        dn_handles,
+        gu_scales,
+        weights,
+        x,
+        n_ff.to_u32(),
+        d.to_u32(),
+        situ_beta,
+        situ_linear_beta,
+    ) == 1
+}
+
+/// Async Phase 2: queue MISS experts with `add_to_out=1` on the same serial queue, wait once, read `out`.
+pub fn metal_moe_finish(
+    gu_ty: GgmlType,
+    dn_ty: GgmlType,
+    gu_handles: [u64],
+    dn_handles: [u64],
+    gu_scales: [f32],
+    weights: [f32],
+    mut out: [f32],
+    n_ff: u64,
+    d: u64,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) -> bool needs { MetalHost } {
+    let .Some(gu_code) = metal_ty_code(gu_ty) else { return false }
+    let .Some(dn_code) = metal_ty_code(dn_ty) else { return false }
+    if (d % ggml_block_size(gu_ty)) != 0 || (n_ff % ggml_block_size(dn_ty)) != 0 {
+        return false
+    }
+    MetalHost.moe_finish(
+        gu_code,
+        dn_code,
+        gu_handles,
+        dn_handles,
+        gu_scales,
+        weights,
         mut out,
         n_ff.to_u32(),
         d.to_u32(),
