@@ -504,7 +504,11 @@ fn run_layer(
     let gqa_ratio = n_head / n_head_kv
     let n_extent: u64 = if is_swa { cfg.sliding_window } else { cfg.n_relative_extent }
     for kh in 0..n_head_kv {
-        kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+        if use_accel {
+            kv.read_head_window_accel(il, kh, k_start, k_end, mut sc.kv_k_win, mut sc.kv_v_win)
+        } else {
+            kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+        }
         for g in 0..gqa_ratio {
             let h = kh * gqa_ratio + g
             let q_off = h * hd

@@ -11,6 +11,7 @@ pub struct ServeConfig {
     pub backend: BackendKind
     pub default_effort: str
     pub idle_timeout_s: u64
+    pub speculative: bool
 }
 
 /// Parsed HTTP/1.1 request line + body.
@@ -33,13 +34,14 @@ pub struct ChatReq {
     pub stops: Vec<str>
 }
 
-/// Persistent warm model + Metal expert cache + prefix KV snapshot held in RAM while active.
+/// Persistent warm model + Metal expert cache + multi-slot LCP prefix KV cache held in RAM while active.
 struct LoadedRuntime {
     model: InklingModel
     ec: ExpertCache
     kv: KvCache
     sc: ScratchBuffers
-    prefix_snap: KvPrefixSnapshot
+    spec: SpecScratch
+    prefix_cache: PrefixCache
     rec_max: u64
     live_avail: u64
 }
@@ -49,7 +51,10 @@ struct LoadedRuntime {
 struct DaemonStats {
     requests: u64
     prefix_hits: u64
+    prefix_tokens_saved: u64
     tokens_generated: u64
+    spec_drafted: u64
+    spec_accepted: u64
 }
 
 fn find_header_end(raw: [u8]) -> Option<u64> {
@@ -246,6 +251,7 @@ fn build_health_json(
     let phys_mb = sys_phys_footprint() / (1024 * 1024)
     let avail_mb = sys_available_ram() / (1024 * 1024)
     let rec_mb = metal_recommended_max_bytes() / (1024 * 1024)
+    let pressure = sys_memory_pressure()
     let live_bufs = metal_live_count()
     let w = std.json.Writer.new()
     w.begin_object()
@@ -256,12 +262,17 @@ fn build_health_json(
     w.field_str("kv_mode", kv_mode_name(cfg.kv_mode))
     w.field_str("default_effort", cfg.default_effort)
     w.field_u64("idle_timeout_s", cfg.idle_timeout_s)
+    w.field_bool("speculative", cfg.speculative)
     w.field_u64("requests", stats.requests)
     w.field_u64("prefix_hits", stats.prefix_hits)
+    w.field_u64("prefix_tokens_saved", stats.prefix_tokens_saved)
     w.field_u64("tokens_generated", stats.tokens_generated)
+    w.field_u64("spec_drafted", stats.spec_drafted)
+    w.field_u64("spec_accepted", stats.spec_accepted)
     w.field_u64("phys_mb", phys_mb)
     w.field_u64("avail_mb", avail_mb)
     w.field_u64("rec_max_mb", rec_mb)
+    w.field_u64("vm_pressure", pressure.to_u64())
     w.field_u64("metal_live_bufs", live_bufs)
     if rt_opt is .Some(rt) {
         let st = rt.ec.stats()
@@ -270,7 +281,7 @@ fn build_health_json(
         w.field_u64("cache_hit_pct", hit_pct)
         w.field_u64("cache_resident_mb", st.resident_bytes / (1024 * 1024))
         w.field_u64("cache_max_mb", st.max_bytes / (1024 * 1024))
-        w.field_u64("prefix_cached_tokens", rt.prefix_snap.token_ids.len())
+        w.field_u64("prefix_cache_slots", rt.prefix_cache.entries.len())
     }
     w.end_object()
     w.finish()
@@ -281,10 +292,13 @@ struct CompletionMeta {
     model_id: str
     finish_reason: str
     prompt_tokens: u64
+    prefix_matched_tokens: u64
     completion_tokens: u64
     prefill_ms: u64
     gen_ms: u64
     prefix_cached: bool
+    spec_accepted: u64
+    spec_drafted: u64
 }
 
 fn build_chat_completion_json(content: str, reasoning: str, meta: CompletionMeta) -> str {
@@ -325,6 +339,9 @@ fn build_chat_completion_json(content: str, reasoning: str, meta: CompletionMeta
     w.field_u64("gen_ms", meta.gen_ms)
     w.field_f64("tok_per_s", tok_s)
     w.field_bool("prefix_cached", meta.prefix_cached)
+    w.field_u64("prefix_matched_tokens", meta.prefix_matched_tokens)
+    w.field_u64("spec_accepted", meta.spec_accepted)
+    w.field_u64("spec_drafted", meta.spec_drafted)
     w.end_object()
     w.end_object()
     w.finish()
@@ -417,13 +434,20 @@ fn load_daemon_runtime(cfg: ServeConfig) -> LoadedRuntime needs { std.sys.Fs, st
     }
     let load_ms = (std.perf.now_ns() - t0) / 1000000
     let phys = sys_phys_footprint()
-    print_line("Loaded model in ${load_ms}ms | cache=${fmt_mb(budget_bytes)} | kv=${kv_mode_name(cfg.kv_mode)} ctx=${cfg.ctx_len} | phys=${fmt_mb(phys)} avail=${fmt_gb(live_avail)} rec_max=${fmt_gb(rec_max)}")?
+    let pressure = sys_memory_pressure()
+    print_line("Loaded model in ${load_ms}ms | cache=${fmt_mb(budget_bytes)} | kv=${kv_mode_name(cfg.kv_mode)} ctx=${cfg.ctx_len} | phys=${fmt_mb(phys)} avail=${fmt_gb(live_avail)} rec_max=${fmt_gb(rec_max)} pressure=${pressure}")?
+    let spec = if use_metal && cfg.speculative {
+        spec_scratch_new(model.cfg, kv.conv_state.len())
+    } else {
+        spec_scratch_new(model.cfg, 0)
+    }
     LoadedRuntime {
         model: move model,
         ec: move ec,
         kv: move kv,
         sc: move sc,
-        prefix_snap: kv_prefix_snapshot_empty(),
+        spec: move spec,
+        prefix_cache: prefix_cache_new(4),
         rec_max: rec_max,
         live_avail: live_avail,
     }
@@ -434,6 +458,28 @@ fn unload_daemon_runtime(mut rt_opt: Option<LoadedRuntime>) needs { MetalHost } 
     if taken is .Some(rt) {
         rt.ec.release_metal()
         rt.model.release_metal()
+        metal_trim_scratch()
+    }
+}
+
+/// Elastic guardian adjustment between requests / idle ticks (only when `--expert-cache-mb 0`).
+priv fn elastic_resize_cache(cfg: ServeConfig, mut rt: LoadedRuntime) needs { MetalHost } {
+    if cfg.expert_cache_mb > 0 || cfg.backend != BackendKind.Metal {
+        return
+    }
+    let (target, _rec, avail) = compute_guardian_cache_bytes_live(
+        rt.model,
+        rt.kv,
+        cfg.ctx_len,
+        0,
+        rt.ec.resident_bytes,
+        true,
+    )
+    rt.live_avail = avail
+    // Apply immediately when shrinking (memory pressure!) or growing by >= 128 MB
+    let cur_max = rt.ec.max_bytes
+    if target < cur_max || (target > cur_max && target - cur_max >= 128u64 * 1024 * 1024) {
+        rt.ec.resize_budget(target)
     }
 }
 
@@ -498,12 +544,23 @@ fn handle_chat_completions(
     let fd = std.sys.Fs.open(cfg.model_path, std.sys.OpenHow.Read)?
     defer { std.sys.Fs.close_quiet(move fd) }
 
+    // Build full token sequence `full_ids = prefix_ids + suffix_ids` for Longest-Common-Prefix lookup
+    let full_ids: Vec<u64> = Vec.with_capacity<u64>(total_prompt)
+    for i in 0..prefix_ids.len() { full_ids.push(prefix_ids[i]) }
+    for i in 0..suffix_ids.len() { full_ids.push(suffix_ids[i]) }
+
+    // Elastic guardian check before starting prefill
+    elastic_resize_cache(cfg, mut rt)
+
     let t0 = std.perf.now_ns()
+    let matched_len: u64 = 0
     let prefix_cached = false
-    if prefix_ids.len() > 0 && u64_slices_eq(rt.prefix_snap.token_ids, prefix_ids) {
-        if rt.kv.restore_prefix(rt.prefix_snap) {
+    if rt.prefix_cache.find_longest_prefix(full_ids) is .Some(best_idx) {
+        if rt.kv.restore_prefix(rt.prefix_cache.entries[best_idx]) {
+            matched_len = rt.prefix_cache.entries[best_idx].token_ids.len()
             prefix_cached = true
             stats.prefix_hits += 1
+            stats.prefix_tokens_saved += matched_len
         }
     }
     if !prefix_cached {
@@ -511,11 +568,13 @@ fn handle_chat_completions(
         if prefix_ids.len() > 0 {
             let need_logits = suffix_ids.len() == 0
             prefill_slice_at(mut rt, prefix_ids, 0, need_logits, fd, use_metal)?
-            rt.prefix_snap = rt.kv.snapshot_prefix(prefix_ids)
+            let sys_snap = rt.kv.snapshot_prefix(prefix_ids)
+            rt.prefix_cache.put(move sys_snap, true)
+            matched_len = prefix_ids.len()
         }
     }
-    if suffix_ids.len() > 0 {
-        prefill_slice_at(mut rt, suffix_ids, prefix_ids.len(), true, fd, use_metal)?
+    if matched_len < total_prompt {
+        prefill_slice_at(mut rt, full_ids[matched_len..total_prompt], matched_len, true, fd, use_metal)?
     }
     let t_prefill = std.perf.now_ns()
 
@@ -548,23 +607,28 @@ fn handle_chat_completions(
     let rng = scfg.seed
     let pos = total_prompt
     let gen_count: u64 = 0
+    let history: Vec<u64> = full_ids.clone()
     let pending_utf8: Vec<u8> = []
     let in_thinking = false
     let full_content: str = ""
     let full_reasoning: str = ""
     let finish_reason: str = "length"
+    let use_spec = use_metal && cfg.speculative && scfg.temperature == 0.0 && rt.spec.conv_snaps.len() > 0
+    let req_spec_drafted: u64 = 0
+    let req_spec_accepted: u64 = 0
+    let v_pad = rt.model.cfg.vocab_size_padded
+    let v_unpad = rt.model.cfg.vocab_size_unpadded
+    let conv_len = rt.kv.conv_state.len()
 
-    for _step in 0..req.max_tokens {
-        if !stream_ok || pos >= cfg.ctx_len {
-            break
-        }
-        let (next_id, next_rng) = sample_logits(rt.sc.logits, rt.model.cfg.vocab_size_unpadded, scfg, rng)
+    while gen_count < req.max_tokens && stream_ok && pos < cfg.ctx_len {
+        let (next_id, next_rng) = sample_logits(rt.sc.logits, v_unpad, scfg, rng)
         rng = next_rng
         if rt.model.tokenizer.is_stop_token_mode(next_id, allow_thinking) {
             finish_reason = "stop"
             break
         }
         gen_count += 1
+        history.push(next_id)
         let piece = rt.model.tokenizer.piece_str(next_id)
         let emit_content: str = ""
         let emit_reasoning: str = ""
@@ -585,12 +649,8 @@ fn handle_chat_completions(
             }
         }
 
-        if emit_reasoning.len() > 0 {
-            full_reasoning.push(emit_reasoning)
-        }
-        if emit_content.len() > 0 {
-            full_content.push(emit_content)
-        }
+        if emit_reasoning.len() > 0 { full_reasoning.push(emit_reasoning) }
+        if emit_content.len() > 0 { full_content.push(emit_content) }
         if req.stream && (emit_content.len() > 0 || emit_reasoning.len() > 0) {
             let sse = build_sse_chunk_json(SseChunk {
                 req_id: req_id.clone(),
@@ -601,9 +661,7 @@ fn handle_chat_completions(
                 finish_reason: "",
             })
             stream_ok = http_send_sse_data(client_fd, sse)
-            if !stream_ok {
-                break
-            }
+            if !stream_ok { break }
         }
         if !in_thinking && req.stops.len() > 0 {
             if match_any_stop(full_content, req.stops) is .Some(trim_len) {
@@ -614,8 +672,109 @@ fn handle_chat_completions(
                 break
             }
         }
+
+        if use_spec && gen_count < req.max_tokens && pos + 1 < cfg.ctx_len {
+            let rem_gen = req.max_tokens - gen_count
+            let rem_ctx = cfg.ctx_len - pos - 1
+            let cap_d = if rem_gen < rem_ctx { rem_gen } else { rem_ctx }
+            let max_d = if cap_d < MAX_SPEC_DRAFT { cap_d } else { MAX_SPEC_DRAFT }
+            let n_draft = draft_ngram_tokens(history, max_d, mut rt.spec.draft_ids)
+            if n_draft > 0 {
+                let m = 1 + n_draft
+                rt.spec.batch_ids[0] = next_id
+                for j in 0..n_draft {
+                    rt.spec.batch_ids[1 + j] = rt.spec.draft_ids[j]
+                }
+                let rb = rt.kv.save_rollback(pos, m)
+                forward_verify_batch(rt.model, rt.spec.batch_ids[0..m], pos, fd, mut rt.ec, mut rt.kv, mut rt.sc, mut rt.spec)?
+                req_spec_drafted += n_draft
+                let accepted: u64 = 0
+                let hit_stop = false
+                for j in 0..n_draft {
+                    let vo = j * v_pad
+                    let pred = argmax_logits(rt.spec.verify_logits[vo..(vo + v_unpad)], v_unpad)
+                    if pred == rt.spec.draft_ids[j] {
+                        if rt.model.tokenizer.is_stop_token_mode(pred, allow_thinking) {
+                            finish_reason = "stop"
+                            hit_stop = true
+                            break
+                        }
+                        gen_count += 1
+                        history.push(pred)
+                        let p2 = rt.model.tokenizer.piece_str(pred)
+                        let ec2: str = ""
+                        let er2: str = ""
+                        if allow_thinking && p2 == "<|content_thinking|>" {
+                            in_thinking = true
+                        } else if allow_thinking && p2 == "<|end_message|>" {
+                            let tail = stream_flush(mut pending_utf8)
+                            if tail.len() > 0 {
+                                if in_thinking { er2 = move tail } else { ec2 = move tail }
+                            }
+                            in_thinking = false
+                        } else if allow_thinking && (p2 == "<|message_model|>" || p2 == "<|content_text|>") {
+                            // Structural markers
+                        } else {
+                            let chunk = rt.model.tokenizer.stream_push(pred, mut pending_utf8)
+                            if chunk.len() > 0 {
+                                if in_thinking { er2 = move chunk } else { ec2 = move chunk }
+                            }
+                        }
+                        if er2.len() > 0 { full_reasoning.push(er2) }
+                        if ec2.len() > 0 { full_content.push(ec2) }
+                        if req.stream && (ec2.len() > 0 || er2.len() > 0) {
+                            let sse = build_sse_chunk_json(SseChunk {
+                                req_id: req_id.clone(),
+                                model_id: req.model.clone(),
+                                delta_role: "",
+                                delta_content: ec2,
+                                delta_reasoning: er2,
+                                finish_reason: "",
+                            })
+                            stream_ok = http_send_sse_data(client_fd, sse)
+                        }
+                        accepted += 1
+                        req_spec_accepted += 1
+                        if !stream_ok {
+                            hit_stop = true
+                            break
+                        }
+                        if !in_thinking && req.stops.len() > 0 {
+                            if match_any_stop(full_content, req.stops) is .Some(trim_len) {
+                                if !req.stream && full_content.len() >= trim_len {
+                                    full_content = full_content[0..(full_content.len() - trim_len)].clone()
+                                }
+                                finish_reason = "stop"
+                                hit_stop = true
+                                break
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+                let keep_count = 1 + accepted
+                if accepted < n_draft {
+                    rt.kv.rollback_to(rb, keep_count, rt.spec.conv_snaps[(accepted * conv_len)..((accepted + 1) * conv_len)])
+                }
+                let final_vo = accepted * v_pad
+                copy_f32(rt.spec.verify_logits[final_vo..(final_vo + v_unpad)], mut rt.sc.logits[0..v_unpad])
+                pos += keep_count
+                if hit_stop { break }
+                continue
+            }
+        }
+
         forward_token(rt.model, next_id, pos, fd, mut rt.ec, mut rt.kv, mut rt.sc)?
         pos += 1
+    }
+
+    // Snapshot completed multi-turn conversation prefix (`history[0..pos]`) into LCP cache
+    // so follow-up turns / retries skip re-prefilling the entire prior conversation
+    // (works for both `finish_reason == "stop"` and `"length"` since `pos` tracks exact KV len!).
+    if pos > prefix_ids.len() && pos <= history.len() && stream_ok {
+        let conv_snap = rt.kv.snapshot_prefix(history[0..pos])
+        rt.prefix_cache.put(move conv_snap, false)
     }
 
     let tail = stream_flush(mut pending_utf8)
@@ -653,6 +812,8 @@ fn handle_chat_completions(
     let prefill_ms = (t_prefill - t0) / 1000000
     let gen_ms = (t_end - t_prefill) / 1000000
     stats.tokens_generated += gen_count
+    stats.spec_drafted += req_spec_drafted
+    stats.spec_accepted += req_spec_accepted
 
     if req.stream {
         if stream_ok {
@@ -673,10 +834,13 @@ fn handle_chat_completions(
             model_id: req.model.clone(),
             finish_reason: finish_reason,
             prompt_tokens: total_prompt,
+            prefix_matched_tokens: if prefix_cached { matched_len } else { 0 },
             completion_tokens: gen_count,
             prefill_ms: prefill_ms,
             gen_ms: gen_ms,
             prefix_cached: prefix_cached,
+            spec_accepted: req_spec_accepted,
+            spec_drafted: req_spec_drafted,
         }
         let body = build_chat_completion_json(full_content, full_reasoning, meta)
         http_send_json(client_fd, "200 OK", body)
@@ -686,8 +850,9 @@ fn handle_chat_completions(
     let st = rt.ec.stats()
     let tot_c = st.hits + st.misses
     let hit_pct = if tot_c > 0 { (st.hits * 100) / tot_c } else { 0 }
-    let p_tag = if prefix_cached { "HIT(${prefix_ids.len()} tok)" } else { "MISS" }
-    print_line("[req #${stats.requests}] prompt=${total_prompt} (prefix=${p_tag}, ${prefill_ms}ms) gen=${gen_count} (${tok_s_x10 / 10}.${tok_s_x10 % 10} tok/s) cache=${hit_pct}% phys=${fmt_mb(sys_phys_footprint())}")?
+    let p_tag = if prefix_cached { "HIT(${matched_len} tok)" } else { "MISS" }
+    let sp_tag = if req_spec_drafted > 0 { " spec=${req_spec_accepted}/${req_spec_drafted}" } else { "" }
+    print_line("[req #${stats.requests}] prompt=${total_prompt} (prefix=${p_tag}, ${prefill_ms}ms) gen=${gen_count} (${tok_s_x10 / 10}.${tok_s_x10 % 10} tok/s)${sp_tag} cache=${hit_pct}% (${fmt_mb(st.resident_bytes)}/${fmt_mb(st.max_bytes)}) phys=${fmt_mb(sys_phys_footprint())}")?
 }
 
 /// Run the persistent local OpenAI-compatible HTTP daemon (`inkling serve`).
@@ -705,7 +870,7 @@ pub fn cmd_serve(cfg: ServeConfig) needs { std.sys.Fs, std.sys.Stdio, MetalHost,
     let rt_opt: Option<LoadedRuntime> = .Some(load_daemon_runtime(cfg)?)
     defer { unload_daemon_runtime(mut rt_opt) }
 
-    let stats = DaemonStats { requests: 0, prefix_hits: 0, tokens_generated: 0 }
+    let stats = DaemonStats { requests: 0, prefix_hits: 0, prefix_tokens_saved: 0, tokens_generated: 0, spec_drafted: 0, spec_accepted: 0 }
     let last_active_ns = std.perf.now_ns()
     // 2 MB request buffer (enough for large multi-turn coding contexts)
     let req_buf: Vec<u8> = make_zero_bytes(2 * 1024 * 1024)
@@ -717,11 +882,22 @@ pub fn cmd_serve(cfg: ServeConfig) needs { std.sys.Fs, std.sys.Stdio, MetalHost,
             break
         }
         if client_fd == -1 {
-            if rt_opt.is_some() && cfg.idle_timeout_s > 0 {
-                let idle_ns = std.perf.now_ns() - last_active_ns
-                if idle_ns >= cfg.idle_timeout_s * 1000000000 {
-                    unload_daemon_runtime(mut rt_opt)
-                    print_line("Idle timeout (${cfg.idle_timeout_s}s) — unloaded Metal buffers (live_bufs=${metal_live_count()}, phys=${fmt_mb(sys_phys_footprint())})")?
+            if rt_opt.is_some() {
+                if cfg.idle_timeout_s > 0 {
+                    let idle_ns = std.perf.now_ns() - last_active_ns
+                    if idle_ns >= cfg.idle_timeout_s * 1000000000 {
+                        unload_daemon_runtime(mut rt_opt)
+                        print_line("Idle timeout (${cfg.idle_timeout_s}s) — unloaded Metal buffers (live_bufs=${metal_live_count()}, phys=${fmt_mb(sys_phys_footprint())})")?
+                        continue
+                    }
+                }
+                // Respond dynamically to macOS VM pressure even while idle between requests
+                if sys_memory_pressure() >= 2 && cfg.expert_cache_mb == 0 {
+                    let taken = std.mem.take(mut rt_opt)
+                    if taken is .Some(rt) {
+                        elastic_resize_cache(cfg, mut rt)
+                        rt_opt = .Some(move rt)
+                    }
                 }
             }
             continue

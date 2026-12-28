@@ -11,6 +11,8 @@ fn default_model_repo(quant: str) -> str {
 fn default_model_file(quant: str) -> str {
     if quant == "q3" || quant == "Q3" {
         "Inkling-2-Mini-UD-Q3_K_XL.gguf"
+    } else if quant == "iq3" || quant == "IQ3" {
+        "Inkling-2-Mini-UD-IQ3_XXS.gguf"
     } else if quant == "iq4" || quant == "IQ4" {
         "Inkling-2-Mini-UD-IQ4_XS.gguf"
     } else if quant == "nvfp4" || quant == "NVFP4" {

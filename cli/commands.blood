@@ -65,18 +65,23 @@ pub struct RunOptions {
     pub system_prompt: str
     pub effort: str
     pub profile: bool
+    pub speculative: bool
 }
 
 fn default_run_options() -> RunOptions {
-    RunOptions { stream: false, chat: false, system_prompt: "", effort: "0", profile: false }
+    RunOptions { stream: false, chat: false, system_prompt: "", effort: "0", profile: false, speculative: true }
 }
 
-/// Shared System Health Guardian budget calculation used by both `inkling run` and `inkling serve`.
-fn compute_guardian_cache_bytes(
+/// Shared elastic System Health Guardian budget calculation used by `inkling run` and `inkling serve`.
+/// `cur_cache_bytes` is the expert cache's current resident bytes (0 at initial load).
+/// Uses macOS `HOST_VM_INFO64` reclaimable memory + `kern.memorystatus_vm_pressure_level`
+/// WITHOUT double-subtracting already-allocated model weights!
+fn compute_guardian_cache_bytes_live(
     model: InklingModel,
     kv: KvCache,
     ctx_len: u64,
     expert_cache_mb: u64,
+    cur_cache_bytes: u64,
     use_metal: bool,
 ) -> (u64, u64, u64) needs { MetalHost } {
     let rec_max = if use_metal { metal_recommended_max_bytes() } else { 0 }
@@ -84,18 +89,51 @@ fn compute_guardian_cache_bytes(
     let budget_bytes = if expert_cache_mb > 0 {
         expert_cache_mb * 1024 * 1024
     } else if use_metal && rec_max > 0 {
-        let gpu_cap = (rec_max * 78) / 100
-        let floor_cap: u64 = 2048u64 * 1024 * 1024
-        let live_cap = if live_avail > floor_cap { live_avail } else { floor_cap }
-        let safe_ceiling = if live_cap < gpu_cap { live_cap } else { gpu_cap }
+        let pressure = sys_memory_pressure()
+        let cur_phys = sys_phys_footprint()
+        // Cap auto-guardian strictly at 65% of Metal's recommendedMaxWorkingSetSize
+        // (~7.7 GB total footprint -> ~6.2 GB expert cache on 16 GB M3) so desktop
+        // apps + macOS stay swap-free under sustained multi-turn daemon load!
+        let gpu_cap = (rec_max * 65) / 100
         let scratch_est = scratch_budget_bytes(model.cfg, ctx_len)
         let fixed_used = model.pinned_bytes + kv.kv_allocated_bytes() + kv.conv_allocated_bytes() + scratch_est
-        let avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
-        if avail < model.streamed_expert_total_bytes { avail } else { model.streamed_expert_total_bytes }
+        if pressure >= 4 {
+            // CRITICAL (red) pressure: immediately shed down to safe minimum (~512 MB)
+            let crit_cap: u64 = 512u64 * 1024 * 1024
+            if crit_cap < model.streamed_expert_total_bytes { crit_cap } else { model.streamed_expert_total_bytes }
+        } else if pressure == 2 {
+            // WARN (yellow) pressure: shrink gently by 25% (floor 1.5 GB) so macOS avoids swap
+            let warn_floor: u64 = 1536u64 * 1024 * 1024
+            let target = if cur_cache_bytes > warn_floor { (cur_cache_bytes * 3) / 4 } else { warn_floor }
+            let clamped = if target > warn_floor { target } else { warn_floor }
+            if clamped < model.streamed_expert_total_bytes { clamped } else { model.streamed_expert_total_bytes }
+        } else {
+            // NORMAL (green) pressure: total safe footprint = min(78% * rec_max, cur_phys + live_avail)
+            // Because `cur_phys` already includes `fixed_used + cur_cache_bytes`, subtracting `fixed_used`
+            // ONCE yields the exact swap-free expert cache headroom!
+            let total_headroom = cur_phys + live_avail
+            let safe_ceiling = if total_headroom < gpu_cap { total_headroom } else { gpu_cap }
+            let raw_avail = if safe_ceiling > fixed_used { safe_ceiling - fixed_used } else { 0 }
+            let green_floor: u64 = 3072u64 * 1024 * 1024
+            let max_floor = if gpu_cap > fixed_used { gpu_cap - fixed_used } else { 0 }
+            let eff_floor = if green_floor < max_floor { green_floor } else { max_floor }
+            let target = if raw_avail > eff_floor { raw_avail } else { eff_floor }
+            if target < model.streamed_expert_total_bytes { target } else { model.streamed_expert_total_bytes }
+        }
     } else {
         model.streamed_expert_total_bytes
     }
     (budget_bytes, rec_max, live_avail)
+}
+
+fn compute_guardian_cache_bytes(
+    model: InklingModel,
+    kv: KvCache,
+    ctx_len: u64,
+    expert_cache_mb: u64,
+    use_metal: bool,
+) -> (u64, u64, u64) needs { MetalHost } {
+    compute_guardian_cache_bytes_live(model, kv, ctx_len, expert_cache_mb, 0, use_metal)
 }
 
 fn run_inference(
@@ -179,19 +217,30 @@ fn run_inference_with_opts(
 
     let rng = sampler_cfg.seed
     let gen_ids: Vec<u64> = []
+    let history: Vec<u64> = prompt_ids.clone()
     let pending_utf8: Vec<u8> = []
     let in_thinking = false
+    let use_spec = use_metal && opts.speculative && sampler_cfg.temperature == 0.0
+    let spec = if use_spec {
+        spec_scratch_new(model.cfg, kv.conv_state.len())
+    } else {
+        spec_scratch_new(model.cfg, 0)
+    }
+    let spec_drafted: u64 = 0
+    let spec_accepted: u64 = 0
+    let v_pad = model.cfg.vocab_size_padded
+    let v_unpad = model.cfg.vocab_size_unpadded
+    let conv_len = kv.conv_state.len()
     let t_gen_start = t_prefill
-    for _t in 0..max_tokens {
-        if pos >= ctx_len {
-            break
-        }
-        let (next_id, next_rng) = sample_logits(sc.logits, model.cfg.vocab_size_unpadded, sampler_cfg, rng)
+
+    while gen_ids.len() < max_tokens && pos < ctx_len {
+        let (next_id, next_rng) = sample_logits(sc.logits, v_unpad, sampler_cfg, rng)
         rng = next_rng
         if model.tokenizer.is_stop_token_mode(next_id, allow_thinking) {
             break
         }
         gen_ids.push(next_id)
+        history.push(next_id)
         if opts.stream {
             let piece = model.tokenizer.piece_str(next_id)
             if allow_thinking && piece == "<|content_thinking|>" {
@@ -213,6 +262,78 @@ fn run_inference_with_opts(
                 }
             }
         }
+        if gen_ids.len() >= max_tokens || pos + 1 >= ctx_len {
+            break
+        }
+
+        if use_spec {
+            let rem_gen = max_tokens - gen_ids.len()
+            let rem_ctx = ctx_len - pos - 1
+            let cap_d = if rem_gen < rem_ctx { rem_gen } else { rem_ctx }
+            let max_d = if cap_d < MAX_SPEC_DRAFT { cap_d } else { MAX_SPEC_DRAFT }
+            let n_draft = draft_ngram_tokens(history, max_d, mut spec.draft_ids)
+            if n_draft > 0 {
+                let m = 1 + n_draft
+                spec.batch_ids[0] = next_id
+                for j in 0..n_draft {
+                    spec.batch_ids[1 + j] = spec.draft_ids[j]
+                }
+                let rb = kv.save_rollback(pos, m)
+                forward_verify_batch(model, spec.batch_ids[0..m], pos, fd, mut ec, mut kv, mut sc, mut spec)?
+                spec_drafted += n_draft
+                let accepted: u64 = 0
+                let hit_stop = false
+                for j in 0..n_draft {
+                    let vo = j * v_pad
+                    let pred = argmax_logits(spec.verify_logits[vo..(vo + v_unpad)], v_unpad)
+                    if pred == spec.draft_ids[j] {
+                        if model.tokenizer.is_stop_token_mode(pred, allow_thinking) {
+                            hit_stop = true
+                            break
+                        }
+                        gen_ids.push(pred)
+                        history.push(pred)
+                        if opts.stream {
+                            let piece = model.tokenizer.piece_str(pred)
+                            if allow_thinking && piece == "<|content_thinking|>" {
+                                in_thinking = true
+                                std.sys.Stdio.write_out("<think>\n")?
+                            } else if allow_thinking && piece == "<|end_message|>" {
+                                let tail = stream_flush(mut pending_utf8)
+                                if tail.len() > 0 { std.sys.Stdio.write_out(tail)? }
+                                if in_thinking {
+                                    in_thinking = false
+                                    std.sys.Stdio.write_out("\n</think>\n")?
+                                }
+                            } else if allow_thinking && (piece == "<|message_model|>" || piece == "<|content_text|>") {
+                                // Control markers
+                            } else {
+                                let chunk = model.tokenizer.stream_push(pred, mut pending_utf8)
+                                if chunk.len() > 0 {
+                                    std.sys.Stdio.write_out(chunk)?
+                                }
+                            }
+                        }
+                        accepted += 1
+                        spec_accepted += 1
+                    } else {
+                        break
+                    }
+                }
+                let keep_count = 1 + accepted
+                if accepted < n_draft {
+                    kv.rollback_to(rb, keep_count, spec.conv_snaps[(accepted * conv_len)..((accepted + 1) * conv_len)])
+                }
+                let final_vo = accepted * v_pad
+                copy_f32(spec.verify_logits[final_vo..(final_vo + v_unpad)], mut sc.logits[0..v_unpad])
+                pos += keep_count
+                if hit_stop {
+                    break
+                }
+                continue
+            }
+        }
+
         forward_token(model, next_id, pos, fd, mut ec, mut kv, mut sc)?
         pos += 1
     }
@@ -243,9 +364,11 @@ fn run_inference_with_opts(
     if !opts.stream {
         print_line("Output: $completion")?
     }
-    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms (${pp_w}.${pp_f} tok/s) gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_w}.${tok_f} tok/s)")?
+    let spec_tag = if spec_drafted > 0 { " spec=${spec_accepted}/${spec_drafted}" } else { "" }
+    print_line("Stats:  load=${load_ms}ms prefill=${prompt_ids.len()} tok in ${prefill_ms}ms (${pp_w}.${pp_f} tok/s) gen=${gen_ids.len()} tok in ${gen_ms}ms (${tok_w}.${tok_f} tok/s)${spec_tag}")?
     print_line("Cache:  hits=${st.hits} misses=${st.misses} (${hit_pct}% hit) evictions=${st.evictions} read=${fmt_mb(st.bytes_read)} resident=${fmt_mb(st.resident_bytes)}/${fmt_mb(st.max_bytes)}")?
-    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)} phys=${fmt_mb(phys)}/${fmt_gb(host_ram)} avail=${fmt_gb(live_avail)} rec_max=${fmt_gb(rec_max)}")?
+    let pressure = if use_metal { sys_memory_pressure() } else { 1 }
+    print_line("Memory: pinned=${fmt_mb(model.pinned_bytes)} kv=${fmt_mb(kv.kv_allocated_bytes())} conv=${fmt_mb(kv.conv_allocated_bytes())} mode=${kv_mode_name(kv_mode)} phys=${fmt_mb(phys)}/${fmt_gb(host_ram)} avail=${fmt_gb(live_avail)} rec_max=${fmt_gb(rec_max)} pressure=${pressure}")?
     if opts.profile && gen_ids.len() > 0 {
         let n_g = gen_ids.len()
         let p0 = (sc.prof_ns[0] / 1000000)
@@ -419,6 +542,9 @@ fn cmd_bench(backend: BackendKind) needs { std.sys.Stdio, MetalHost } fails { st
     bench_one_shape("attn_q   ", GgmlType.Q4_K, 3072, 2304, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.NVFP4, 2560, 2304, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.IQ4_XS, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ3_S, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ3_XXS, 2560, 2304, iters, use_metal)?
+    bench_one_shape("moe_up   ", GgmlType.IQ2_S, 2560, 2304, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.IQ4_NL, 2560, 2304, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.Q4_K, 2560, 2304, iters, use_metal)?
     bench_one_shape("moe_up   ", GgmlType.Q5_K, 2560, 2304, iters, use_metal)?

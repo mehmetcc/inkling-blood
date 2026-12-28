@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "kernels_msl.h"
+#include "iq_grids_msl.h"
 
 static id<MTLDevice> g_device = nil;
 static id<MTLCommandQueue> g_queue = nil;
@@ -24,7 +25,12 @@ static id<MTLComputePipelineState> g_pso_q3_k = nil;
 static id<MTLComputePipelineState> g_pso_q4_k = nil;
 static id<MTLComputePipelineState> g_pso_q5_k = nil;
 static id<MTLComputePipelineState> g_pso_q6_k = nil;
+static id<MTLComputePipelineState> g_pso_iq2_xxs = nil;
+static id<MTLComputePipelineState> g_pso_iq2_xs = nil;
+static id<MTLComputePipelineState> g_pso_iq3_xxs = nil;
 static id<MTLComputePipelineState> g_pso_iq4_nl = nil;
+static id<MTLComputePipelineState> g_pso_iq3_s = nil;
+static id<MTLComputePipelineState> g_pso_iq2_s = nil;
 static id<MTLComputePipelineState> g_pso_iq4_xs = nil;
 static id<MTLComputePipelineState> g_pso_nvfp4 = nil;
 static id<MTLComputePipelineState> g_pso_situ = nil;
@@ -70,7 +76,8 @@ static int32_t init_device(void) {
         g_queue = [g_device newCommandQueue];
         if (!g_queue) { g_init_state = -1; return 0; }
         NSError *err = nil;
-        id<MTLLibrary> lib = [g_device newLibraryWithSource:kInklingMsl options:nil error:&err];
+        NSString *fullMsl = [kInklingMsl stringByAppendingString:kInklingIqGridsMsl];
+        id<MTLLibrary> lib = [g_device newLibraryWithSource:fullMsl options:nil error:&err];
         if (!lib) { g_init_state = -1; return 0; }
         g_pso_f32    = make_pso(lib, @"gemv_f32");
         g_pso_f16    = make_pso(lib, @"gemv_f16");
@@ -83,7 +90,12 @@ static int32_t init_device(void) {
         g_pso_q4_k   = make_pso(lib, @"gemv_q4_k");
         g_pso_q5_k   = make_pso(lib, @"gemv_q5_k");
         g_pso_q6_k   = make_pso(lib, @"gemv_q6_k");
+        g_pso_iq2_xxs = make_pso(lib, @"gemv_iq2_xxs");
+        g_pso_iq2_xs  = make_pso(lib, @"gemv_iq2_xs");
+        g_pso_iq3_xxs = make_pso(lib, @"gemv_iq3_xxs");
         g_pso_iq4_nl = make_pso(lib, @"gemv_iq4_nl");
+        g_pso_iq3_s   = make_pso(lib, @"gemv_iq3_s");
+        g_pso_iq2_s   = make_pso(lib, @"gemv_iq2_s");
         g_pso_iq4_xs = make_pso(lib, @"gemv_iq4_xs");
         g_pso_nvfp4  = make_pso(lib, @"gemv_nvfp4");
         g_pso_situ   = make_pso(lib, @"situ_activate");
@@ -91,7 +103,8 @@ static int32_t init_device(void) {
         g_pso_accum  = make_pso(lib, @"moe_weighted_accum");
         if (!g_pso_f32 || !g_pso_f16 || !g_pso_bf16 || !g_pso_q4_0 || !g_pso_q5_0 ||
             !g_pso_q8_0 || !g_pso_q2_k || !g_pso_q3_k || !g_pso_q4_k || !g_pso_q5_k ||
-            !g_pso_q6_k || !g_pso_iq4_nl || !g_pso_iq4_xs || !g_pso_nvfp4 ||
+            !g_pso_q6_k || !g_pso_iq2_xxs || !g_pso_iq2_xs || !g_pso_iq3_xxs ||
+            !g_pso_iq4_nl || !g_pso_iq3_s || !g_pso_iq2_s || !g_pso_iq4_xs || !g_pso_nvfp4 ||
             !g_pso_situ || !g_pso_situ_const || !g_pso_accum) {
             g_init_state = -1;
             return 0;
@@ -228,6 +241,17 @@ int32_t inkling_metal_pread_batch(
     }
 }
 
+void inkling_metal_trim_scratch(void) {
+    if (g_init_state != 1 || !g_queue) return;
+    @synchronized (g_queue) {
+        g_x_buf = nil; g_x_cap = 0;
+        g_o_buf = nil; g_o_cap = 0;
+        g_moe_gu_buf = nil; g_moe_gu_cap = 0;
+        g_moe_act_buf = nil; g_moe_act_cap = 0;
+        g_moe_dn_buf = nil; g_moe_dn_cap = 0;
+    }
+}
+
 void inkling_metal_release_buf(uint64_t handle) {
     if (handle == 0) return;
     pthread_mutex_lock(&g_buf_mu);
@@ -260,7 +284,12 @@ static id<MTLComputePipelineState> pso_for_ty(uint32_t ggml_ty) {
         case 12: return g_pso_q4_k;
         case 13: return g_pso_q5_k;
         case 14: return g_pso_q6_k;
+        case 16: return g_pso_iq2_xxs;
+        case 17: return g_pso_iq2_xs;
+        case 18: return g_pso_iq3_xxs;
         case 20: return g_pso_iq4_nl;
+        case 21: return g_pso_iq3_s;
+        case 22: return g_pso_iq2_s;
         case 23: return g_pso_iq4_xs;
         case 30: return g_pso_bf16;
         case 40: return g_pso_nvfp4;

@@ -337,6 +337,79 @@ pub fn KvCache.read_head_window(
     }
 }
 
+fn kv_mode_to_u32(mode: KvQuantMode) -> u32 {
+    match mode {
+        KvQuantMode.F32 => 0,
+        KvQuantMode.F16 => 1,
+        KvQuantMode.Q8_0 => 2,
+        KvQuantMode.Q4_0 => 3,
+    }
+}
+
+/// ARM64 NEON-accelerated head window reader for Apple Silicon: unpacks an entire SWA ring
+/// window in ONE C/NEON call (or 1 call per 64-token full-attention page).
+pub fn KvCache.read_head_window_accel(
+    cache: KvCache,
+    il: u64,
+    kv_head: u64,
+    k_start: u64,
+    k_end: u64,
+    mut k_out: [f32],
+    mut v_out: [f32],
+) needs { MetalHost } {
+    if k_end <= k_start {
+        return
+    }
+    let mcode = kv_mode_to_u32(cache.mode)
+    let rb = cache.row_bytes
+    let hd = cache.head_dim
+    let h_off = kv_head * hd
+    let is_swa = cache.slots[il].is_swa
+    if is_swa {
+        let cap = cache.slots[il].cap_tokens
+        MetalHost.accel_kv_unpack_window(
+            cache.slots[il].ring_k,
+            cache.slots[il].ring_v,
+            mcode,
+            rb,
+            cap,
+            hd,
+            h_off,
+            k_start,
+            k_end,
+            mut k_out,
+            mut v_out,
+        )
+    } else {
+        let cur = k_start
+        let out_i: u64 = 0
+        while cur < k_end {
+            let p_idx = cur / KV_PAGE_TOKENS
+            let p_start = cur % KV_PAGE_TOKENS
+            let p_rem = KV_PAGE_TOKENS - p_start
+            let left = k_end - cur
+            let take = if left < p_rem { left } else { p_rem }
+            let o_start = out_i * hd
+            let o_end = (out_i + take) * hd
+            MetalHost.accel_kv_unpack_window(
+                cache.slots[il].pages[p_idx].k_data,
+                cache.slots[il].pages[p_idx].v_data,
+                mcode,
+                rb,
+                KV_PAGE_TOKENS,
+                hd,
+                h_off,
+                p_start,
+                p_start + take,
+                mut k_out[o_start..o_end],
+                mut v_out[o_start..o_end],
+            )
+            cur += take
+            out_i += take
+        }
+    }
+}
+
 /// Base offset into `conv_state` for logical slot `il` and channel offset `ch_off`.
 pub fn KvCache.conv_offset(cache: KvCache, il: u64, ch_off: u64) -> u64 {
     il * cache.conv_slot_stride + ch_off * (cache.n_conv - 1)
@@ -456,4 +529,168 @@ pub fn KvCache.restore_prefix(mut cache: KvCache, snap: KvPrefixSnapshot) -> boo
         cache.conv_state[i] = snap.conv_state[i]
     }
     true
+}
+
+/// True iff `prefix` is a non-empty strict prefix of `full` (`0 < prefix.len() < full.len()`).
+pub fn u64_is_strict_prefix(prefix: [u64], full: [u64]) -> bool {
+    if prefix.len() == 0 || prefix.len() >= full.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Multi-slot Longest-Common-Prefix (LCP) KV + short-conv cache.
+/// Slot 0 holds the system-prompt prefix (pinned across batches); remaining slots
+/// cache recent multi-turn conversation / shared-file prefixes via FIFO rotation.
+pub struct PrefixCache {
+    pub entries: Vec<KvPrefixSnapshot>
+    pub max_entries: u64
+    pub next_evict_slot: u64
+}
+
+pub fn prefix_cache_new(max_entries: u64) -> PrefixCache {
+    let cap = if max_entries < 2 { 2 } else { max_entries }
+    PrefixCache {
+        entries: [],
+        max_entries: cap,
+        next_evict_slot: 1,
+    }
+}
+
+/// Find the entry index whose `token_ids` is the longest strict prefix of `full_ids`.
+pub fn PrefixCache.find_longest_prefix(pc: PrefixCache, full_ids: [u64]) -> Option<u64> {
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    let found = false
+    for i in 0..pc.entries.len() {
+        let tids = pc.entries[i].token_ids
+        if tids.len() > best_len && u64_is_strict_prefix(tids, full_ids) {
+            best_idx = i
+            best_len = tids.len()
+            found = true
+        }
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+/// Store a prefix snapshot. `is_system_prefix = true` pins it into slot 0;
+/// conversation/full-prompt snapshots rotate through slots `1..max_entries`.
+pub fn PrefixCache.put(mut pc: PrefixCache, move snap: KvPrefixSnapshot, is_system_prefix: bool) {
+    if snap.token_ids.len() == 0 {
+        return
+    }
+    // Replace existing identical prefix in place
+    for i in 0..pc.entries.len() {
+        if u64_slices_eq(pc.entries[i].token_ids, snap.token_ids) {
+            pc.entries[i] = move snap
+            return
+        }
+    }
+    if is_system_prefix {
+        if pc.entries.len() == 0 {
+            pc.entries.push(move snap)
+        } else {
+            pc.entries[0] = move snap
+        }
+        return
+    }
+    if pc.entries.len() == 0 {
+        // Reserve slot 0 for system prefix if first insert is a conversation snapshot
+        pc.entries.push(kv_prefix_snapshot_empty())
+    }
+    if pc.entries.len() < pc.max_entries {
+        pc.entries.push(move snap)
+    } else {
+        let slot = if pc.next_evict_slot >= 1 && pc.next_evict_slot < pc.entries.len() {
+            pc.next_evict_slot
+        } else {
+            1
+        }
+        pc.entries[slot] = move snap
+        pc.next_evict_slot = if slot + 1 < pc.entries.len() { slot + 1 } else { 1 }
+    }
+}
+
+/// Lightweight SWA ring-row backup for lossless speculative-decoding rollback
+/// when `pos + m > sliding_window` (zero overhead when `pos + m <= sliding_window`).
+pub struct SwaRingBackup {
+    pub slot_idx: u64
+    pub start_pos: u64
+    pub n_rows: u64
+    pub row_bytes: u64
+    pub saved_k: Vec<u8>
+    pub saved_v: Vec<u8>
+}
+
+pub struct KvRollbackPoint {
+    pub start_pos: u64
+    pub n_tokens: u64
+    pub swa_backups: Vec<SwaRingBackup>
+}
+
+/// Save any SWA ring rows that writing `[start_pos .. start_pos + n_tokens)` would overwrite.
+pub fn KvCache.save_rollback(cache: KvCache, start_pos: u64, n_tokens: u64) -> KvRollbackPoint {
+    let backups: Vec<SwaRingBackup> = []
+    let rb = cache.row_bytes
+    for il in 0..cache.n_slots {
+        let s = cache.slots[il]
+        if s.is_swa && s.cap_tokens > 0 && start_pos + n_tokens > s.cap_tokens {
+            let sk = make_zero_bytes(n_tokens * rb)
+            let sv = make_zero_bytes(n_tokens * rb)
+            for j in 0..n_tokens {
+                let r_off = ((start_pos + j) % s.cap_tokens) * rb
+                let d_off = j * rb
+                for b in 0..rb {
+                    sk[d_off + b] = s.ring_k[r_off + b]
+                    sv[d_off + b] = s.ring_v[r_off + b]
+                }
+            }
+            backups.push(SwaRingBackup {
+                slot_idx: il,
+                start_pos: start_pos,
+                n_rows: n_tokens,
+                row_bytes: rb,
+                saved_k: move sk,
+                saved_v: move sv,
+            })
+        }
+    }
+    KvRollbackPoint { start_pos: start_pos, n_tokens: n_tokens, swa_backups: move backups }
+}
+
+/// Roll back KV lengths and restore any overwritten SWA ring rows for rejected draft positions
+/// `[keep_count .. n_tokens)` (`0 < keep_count <= n_tokens`), plus restore `conv_state`.
+pub fn KvCache.rollback_to(
+    mut cache: KvCache,
+    rb: KvRollbackPoint,
+    keep_count: u64,
+    conv_snap_slice: [f32],
+) {
+    let new_len = rb.start_pos + keep_count
+    for il in 0..cache.n_slots {
+        cache.slots[il].len = new_len
+    }
+    for bi in 0..rb.swa_backups.len() {
+        let bk = rb.swa_backups[bi]
+        let il = bk.slot_idx
+        let cap = cache.slots[il].cap_tokens
+        let row_b = bk.row_bytes
+        for j in keep_count..bk.n_rows {
+            let r_off = ((bk.start_pos + j) % cap) * row_b
+            let s_off = j * row_b
+            for b in 0..row_b {
+                cache.slots[il].ring_k[r_off + b] = bk.saved_k[s_off + b]
+                cache.slots[il].ring_v[r_off + b] = bk.saved_v[s_off + b]
+            }
+        }
+    }
+    let n_c = cache.conv_state.len()
+    for i in 0..n_c {
+        cache.conv_state[i] = conv_snap_slice[i]
+    }
 }

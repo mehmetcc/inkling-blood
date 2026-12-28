@@ -130,6 +130,20 @@ pub fn ExpertCache.release_metal(mut cache: ExpertCache) needs { MetalHost } {
     }
 }
 
+/// Resize the cache's byte ceiling dynamically (e.g. from the live macOS VM pressure guardian).
+/// Immediately evicts coldest slabs and releases their Metal buffers if shrinking below `resident_bytes`.
+pub fn ExpertCache.resize_budget(mut cache: ExpertCache, new_max_bytes: u64) needs { MetalHost } {
+    let eff = if new_max_bytes < cache.min_slab_bytes { cache.min_slab_bytes } else { new_max_bytes }
+    cache.max_bytes = eff
+    while cache.resident_bytes > cache.max_bytes && cache.slabs.len() > 0 {
+        if pick_victim(cache.slabs, std.u64.MAX, std.u64.MAX) is .Some(vidx) {
+            let _ = evict_index_recycle(mut cache, vidx, 0, 0)
+        } else {
+            break
+        }
+    }
+}
+
 pub fn ExpertCache.stats(cache: ExpertCache) -> ExpertCacheStats {
     ExpertCacheStats {
         hits: cache.hits,

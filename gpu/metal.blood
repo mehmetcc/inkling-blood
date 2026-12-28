@@ -8,6 +8,7 @@ extern service MetalHost {
     fn register_buf(data: [u8]) -> u64 = "inkling_metal_register_buf"
     fn alloc_buf(n_bytes: u64) -> u64 = "inkling_metal_alloc_buf"
     fn release_buf(handle: u64) = "inkling_metal_release_buf"
+    fn trim_scratch() = "inkling_metal_trim_scratch"
     fn open_nocache(path: [u8]) -> i32 = "inkling_metal_open_nocache"
     fn close_fd(fd: i32) = "inkling_metal_close_fd"
     fn pread_batch(
@@ -97,6 +98,7 @@ extern service MetalHost {
     fn sys_phys_footprint() -> u64 = "inkling_sys_phys_footprint"
     fn sys_total_ram() -> u64 = "inkling_sys_total_ram"
     fn sys_available_ram() -> u64 = "inkling_sys_available_ram"
+    fn sys_memory_pressure() -> u32 = "inkling_sys_memory_pressure"
     fn accel_sgemv(
         w_data: [f32],
         x_data: [f32],
@@ -156,6 +158,19 @@ extern service MetalHost {
         n_heads: u64,
         mut out_data: [f32],
     ) = "inkling_accel_short_conv"
+    fn accel_kv_unpack_window(
+        src_k: [u8],
+        src_v: [u8],
+        kv_mode: u32,
+        row_bytes: u64,
+        cap_tokens: u64,
+        head_dim: u64,
+        h_off: u64,
+        k_start: u64,
+        k_end: u64,
+        mut k_out: [f32],
+        mut v_out: [f32],
+    ) = "inkling_accel_kv_unpack_window"
     // POSIX TCP HTTP/1.1 + SSE daemon socket bridge
     fn http_listen(host: [u8], port: u32) -> i32 = "inkling_http_listen"
     fn http_accept_poll(listen_fd: i32, timeout_ms: u32) -> i32 = "inkling_http_accept_poll"
@@ -176,7 +191,12 @@ fn metal_ty_code(ty: GgmlType) -> Option<u32> {
         GgmlType.Q4_K => .Some(12u32),
         GgmlType.Q5_K => .Some(13u32),
         GgmlType.Q6_K => .Some(14u32),
+        GgmlType.IQ2_XXS => .Some(16u32),
+        GgmlType.IQ2_XS => .Some(17u32),
+        GgmlType.IQ3_XXS => .Some(18u32),
         GgmlType.IQ4_NL => .Some(20u32),
+        GgmlType.IQ3_S => .Some(21u32),
+        GgmlType.IQ2_S => .Some(22u32),
         GgmlType.IQ4_XS => .Some(23u32),
         GgmlType.BF16 => .Some(30u32),
         GgmlType.NVFP4 => .Some(40u32),
@@ -207,6 +227,16 @@ pub fn sys_total_ram() -> u64 needs { MetalHost } {
 /// Conservative swap-free available RAM right now in bytes (via Mach HOST_VM_INFO64).
 pub fn sys_available_ram() -> u64 needs { MetalHost } {
     MetalHost.sys_available_ram()
+}
+
+/// macOS VM memory pressure level: 1 = normal (green), 2 = warn (yellow), 4 = critical (red).
+pub fn sys_memory_pressure() -> u32 needs { MetalHost } {
+    MetalHost.sys_memory_pressure()
+}
+
+/// Release cached reusable Metal scratch buffers (called on daemon idle-unload).
+pub fn metal_trim_scratch() needs { MetalHost } {
+    MetalHost.trim_scratch()
 }
 
 /// Current number of live persistent Metal buffers registered in this process.

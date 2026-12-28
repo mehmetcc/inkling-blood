@@ -12,6 +12,9 @@
 #include <fcntl.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#if defined(__aarch64__) || defined(__arm64__)
+#include <arm_neon.h>
+#endif
 
 // ---------------- System Memory Health & I/O Telemetry ----------------
 
@@ -35,8 +38,19 @@ uint64_t inkling_sys_total_ram(void) {
     return 0;
 }
 
-/// Conservative swap-free available RAM right now (bytes) via Mach `HOST_VM_INFO64`.
-/// Counts free + speculative + purgeable + clean file-backed pages, minus 1.5 GB OS headroom.
+/// macOS kernel VM memory pressure level:
+///   1 = NORMAL (green), 2 = WARN (yellow), 4 = CRITICAL (red).
+uint32_t inkling_sys_memory_pressure(void) {
+    uint32_t level = 1;
+    size_t sz = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, NULL, 0) == 0) {
+        return level;
+    }
+    return 1;
+}
+
+/// Swap-free reclaimable RAM right now (bytes) via Mach `HOST_VM_INFO64`.
+/// Counts free + speculative + purgeable + max(clean file cache, inactive), minus OS headroom.
 uint64_t inkling_sys_available_ram(void) {
     vm_size_t page_size = 16384;
     host_page_size(mach_host_self(), &page_size);
@@ -45,11 +59,18 @@ uint64_t inkling_sys_available_ram(void) {
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
         return 0;
     }
+    uint64_t clean_reclaim = (uint64_t)vm.external_page_count;
+    if ((uint64_t)vm.inactive_count > clean_reclaim) {
+        clean_reclaim = (uint64_t)vm.inactive_count;
+    }
     uint64_t reclaimable = ((uint64_t)vm.free_count
         + (uint64_t)vm.speculative_count
         + (uint64_t)vm.purgeable_count
-        + (uint64_t)vm.external_page_count) * (uint64_t)page_size;
-    uint64_t reserve = 1536ULL * 1024ULL * 1024ULL; // keep 1.5 GB breathing room for macOS
+        + clean_reclaim) * (uint64_t)page_size;
+    uint32_t pressure = inkling_sys_memory_pressure();
+    uint64_t reserve = (pressure >= 2)
+        ? (2560ULL * 1024ULL * 1024ULL)
+        : (1792ULL * 1024ULL * 1024ULL);
     return (reclaimable > reserve) ? (reclaimable - reserve) : 0;
 }
 
@@ -346,5 +367,168 @@ void inkling_accel_short_conv(
         out[ch] = (c + acc) * inv_denom;
         for (uint64_t t = 0; t + 1 < past_len; ++t) h[t] = h[t + 1];
         h[past_len - 1] = c;
+    }
+}
+
+// ---------------- ARM64 NEON Quantized KV Cache Unpacker ----------------
+
+static inline float f16_le_to_f32(const uint8_t *p) {
+    __fp16 h;
+    memcpy(&h, p, sizeof(h));
+    return (float)h;
+}
+
+static inline void unpack_kv_slice_one(
+    const uint8_t *row_ptr,
+    uint32_t kv_mode,
+    uint64_t h_off,
+    uint64_t head_dim,
+    float *dst)
+{
+    if (kv_mode == 0) { // F32
+        memcpy(dst, row_ptr + h_off * 4, (size_t)head_dim * sizeof(float));
+        return;
+    }
+    if (kv_mode == 1) { // F16
+        const uint8_t *src = row_ptr + h_off * 2;
+        uint64_t i = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+        for (; i + 4 <= head_dim; i += 4) {
+            float16x4_t hv = vld1_f16((const __fp16 *)(src + i * 2));
+            vst1q_f32(dst + i, vcvt_f32_f16(hv));
+        }
+#endif
+        for (; i < head_dim; ++i) dst[i] = f16_le_to_f32(src + i * 2);
+        return;
+    }
+    if (kv_mode == 2) { // Q8_0 (34 B / 32 elems)
+        uint64_t first = (h_off / 32) * 32;
+        uint64_t skip = h_off - first;
+        uint64_t b0 = first / 32;
+        if (skip == 0 && (head_dim & 31) == 0) {
+            uint64_t nb = head_dim / 32;
+            for (uint64_t bi = 0; bi < nb; ++bi) {
+                const uint8_t *blk = row_ptr + (b0 + bi) * 34;
+                float d = f16_le_to_f32(blk);
+                const int8_t *qs = (const int8_t *)(blk + 2);
+                float *out = dst + bi * 32;
+#if defined(__aarch64__) || defined(__arm64__)
+                float32x4_t vd = vdupq_n_f32(d);
+                int8x16_t q0 = vld1q_s8(qs);
+                int8x16_t q1 = vld1q_s8(qs + 16);
+                int16x8_t s0 = vmovl_s8(vget_low_s8(q0));
+                int16x8_t s1 = vmovl_s8(vget_high_s8(q0));
+                int16x8_t s2 = vmovl_s8(vget_low_s8(q1));
+                int16x8_t s3 = vmovl_s8(vget_high_s8(q1));
+                vst1q_f32(out + 0,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+                vst1q_f32(out + 4,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+                vst1q_f32(out + 8,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+                vst1q_f32(out + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+                vst1q_f32(out + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+                vst1q_f32(out + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+                vst1q_f32(out + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+                vst1q_f32(out + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+#else
+                for (int j = 0; j < 32; ++j) out[j] = (float)qs[j] * d;
+#endif
+            }
+            return;
+        }
+        // Unaligned / sub-32 fallback (e.g. synthetic test head_dim=16)
+        uint64_t end_ch = skip + head_dim;
+        uint64_t nb = (end_ch + 31) / 32;
+        for (uint64_t bi = 0; bi < nb; ++bi) {
+            const uint8_t *blk = row_ptr + (b0 + bi) * 34;
+            float d = f16_le_to_f32(blk);
+            const int8_t *qs = (const int8_t *)(blk + 2);
+            for (uint64_t j = 0; j < 32; ++j) {
+                uint64_t idx = bi * 32 + j;
+                if (idx >= skip && idx < end_ch) {
+                    dst[idx - skip] = (float)qs[j] * d;
+                }
+            }
+        }
+        return;
+    }
+    // Q4_0 (18 B / 32 elems)
+    uint64_t first = (h_off / 32) * 32;
+    uint64_t skip = h_off - first;
+    uint64_t b0 = first / 32;
+    if (skip == 0 && (head_dim & 31) == 0) {
+        uint64_t nb = head_dim / 32;
+        for (uint64_t bi = 0; bi < nb; ++bi) {
+            const uint8_t *blk = row_ptr + (b0 + bi) * 18;
+            float d = f16_le_to_f32(blk);
+            const uint8_t *qs = blk + 2;
+            float *out = dst + bi * 32;
+#if defined(__aarch64__) || defined(__arm64__)
+            float32x4_t vd = vdupq_n_f32(d);
+            uint8x16_t raw = vld1q_u8(qs);
+            uint8x16_t mask = vdupq_n_u8(0x0F);
+            int16x8_t v8 = vdupq_n_s16(8);
+            uint8x16_t lo_u = vandq_u8(raw, mask);
+            uint8x16_t hi_u = vshrq_n_u8(raw, 4);
+            int16x8_t l0 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(lo_u))), v8);
+            int16x8_t l1 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(lo_u))), v8);
+            int16x8_t h0 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(hi_u))), v8);
+            int16x8_t h1 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(hi_u))), v8);
+            vst1q_f32(out + 0,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l0))),  vd));
+            vst1q_f32(out + 4,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(l0))), vd));
+            vst1q_f32(out + 8,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l1))),  vd));
+            vst1q_f32(out + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(l1))), vd));
+            vst1q_f32(out + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))),  vd));
+            vst1q_f32(out + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))), vd));
+            vst1q_f32(out + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))),  vd));
+            vst1q_f32(out + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))), vd));
+#else
+            for (int j = 0; j < 16; ++j) {
+                uint8_t bv = qs[j];
+                out[j] = (float)((int)(bv & 0x0F) - 8) * d;
+                out[j + 16] = (float)((int)(bv >> 4) - 8) * d;
+            }
+#endif
+        }
+        return;
+    }
+    uint64_t end_ch = skip + head_dim;
+    uint64_t nb = (end_ch + 31) / 32;
+    for (uint64_t bi = 0; bi < nb; ++bi) {
+        const uint8_t *blk = row_ptr + (b0 + bi) * 18;
+        float d = f16_le_to_f32(blk);
+        const uint8_t *qs = blk + 2;
+        for (uint64_t j = 0; j < 16; ++j) {
+            uint8_t bv = qs[j];
+            uint64_t i0 = bi * 32 + j;
+            uint64_t i1 = i0 + 16;
+            if (i0 >= skip && i0 < end_ch) dst[i0 - skip] = (float)((int)(bv & 0x0F) - 8) * d;
+            if (i1 >= skip && i1 < end_ch) dst[i1 - skip] = (float)((int)(bv >> 4) - 8) * d;
+        }
+    }
+}
+
+/// Unpack a window `[k_start..k_end)` of quantized K & V rows for one KV head
+/// from a ring buffer or 64-token page into contiguous `f32` `[n_keys, head_dim]` buffers.
+void inkling_accel_kv_unpack_window(
+    const uint8_t *src_k, size_t sk_len,
+    const uint8_t *src_v, size_t sv_len,
+    uint32_t kv_mode,
+    uint64_t row_bytes,
+    uint64_t cap_tokens,
+    uint64_t head_dim,
+    uint64_t h_off,
+    uint64_t k_start,
+    uint64_t k_end,
+    float *k_out, size_t ko_len,
+    float *v_out, size_t vo_len)
+{
+    if (!src_k || !src_v || !k_out || !v_out || k_end <= k_start || cap_tokens == 0 || row_bytes == 0) return;
+    uint64_t n_keys = k_end - k_start;
+    if (ko_len < n_keys * head_dim || vo_len < n_keys * head_dim) return;
+    if (sk_len < cap_tokens * row_bytes || sv_len < cap_tokens * row_bytes) return;
+    for (uint64_t i = 0; i < n_keys; ++i) {
+        uint64_t slot = (k_start + i) % cap_tokens;
+        size_t off = (size_t)(slot * row_bytes);
+        unpack_kv_slice_one(src_k + off, kv_mode, h_off, head_dim, k_out + i * head_dim);
+        unpack_kv_slice_one(src_v + off, kv_mode, h_off, head_dim, v_out + i * head_dim);
     }
 }

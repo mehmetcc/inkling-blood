@@ -1,9 +1,8 @@
 namespace inkling
 
-/// GGML tensor quantization types supported natively on both CPU and Apple M3 Metal.
-/// Covers 100% of tensors in `unsloth/Inkling-2-Mini-UD-Q4_K_M.gguf`,
-/// `unsloth/Inkling-2-Mini-UD-IQ4_XS.gguf`, `ggml-org/Inkling-2-Mini-NVFP4.gguf`,
-/// and `ggml-org/Inkling-2-Mini-IQ4_NL.gguf`.
+/// GGML tensor quantization types supported natively on both CPU and Apple M3 Metal (19 formats).
+/// Covers 100% of tensors in `UD-Q4_K_M`, `UD-IQ4_XS`, `UD-Q3_K_XL`, `UD-IQ3_XXS`,
+/// `NVFP4`, and `IQ4_NL` Inkling 2 Mini checkpoints.
 @derive(Copy, std.Eq)
 pub enum GgmlType {
     F32,
@@ -16,7 +15,12 @@ pub enum GgmlType {
     Q4_K,
     Q5_K,
     Q6_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
     IQ4_NL,
+    IQ3_S,
+    IQ2_S,
     IQ4_XS,
     BF16,
     NVFP4,
@@ -35,7 +39,12 @@ pub fn ggml_type_from_u32(v: u32) -> GgmlType {
         12 => GgmlType.Q4_K,
         13 => GgmlType.Q5_K,
         14 => GgmlType.Q6_K,
+        16 => GgmlType.IQ2_XXS,
+        17 => GgmlType.IQ2_XS,
+        18 => GgmlType.IQ3_XXS,
         20 => GgmlType.IQ4_NL,
+        21 => GgmlType.IQ3_S,
+        22 => GgmlType.IQ2_S,
         23 => GgmlType.IQ4_XS,
         30 => GgmlType.BF16,
         40 => GgmlType.NVFP4,
@@ -55,7 +64,12 @@ pub fn ggml_type_to_u32(t: GgmlType) -> u32 {
         GgmlType.Q4_K => 12,
         GgmlType.Q5_K => 13,
         GgmlType.Q6_K => 14,
+        GgmlType.IQ2_XXS => 16,
+        GgmlType.IQ2_XS => 17,
+        GgmlType.IQ3_XXS => 18,
         GgmlType.IQ4_NL => 20,
+        GgmlType.IQ3_S => 21,
+        GgmlType.IQ2_S => 22,
         GgmlType.IQ4_XS => 23,
         GgmlType.BF16 => 30,
         GgmlType.NVFP4 => 40,
@@ -75,7 +89,12 @@ pub fn ggml_type_name(t: GgmlType) -> str {
         GgmlType.Q4_K => "q4_k",
         GgmlType.Q5_K => "q5_k",
         GgmlType.Q6_K => "q6_k",
+        GgmlType.IQ2_XXS => "iq2_xxs",
+        GgmlType.IQ2_XS => "iq2_xs",
+        GgmlType.IQ3_XXS => "iq3_xxs",
         GgmlType.IQ4_NL => "iq4_nl",
+        GgmlType.IQ3_S => "iq3_s",
+        GgmlType.IQ2_S => "iq2_s",
         GgmlType.IQ4_XS => "iq4_xs",
         GgmlType.BF16 => "bf16",
         GgmlType.NVFP4 => "nvfp4",
@@ -98,6 +117,11 @@ pub fn ggml_block_size(t: GgmlType) -> u64 {
         GgmlType.Q4_K => 256,
         GgmlType.Q5_K => 256,
         GgmlType.Q6_K => 256,
+        GgmlType.IQ2_XXS => 256,
+        GgmlType.IQ2_XS => 256,
+        GgmlType.IQ3_XXS => 256,
+        GgmlType.IQ3_S => 256,
+        GgmlType.IQ2_S => 256,
         GgmlType.IQ4_XS => 256,
         GgmlType.Unknown => 1,
     }
@@ -118,6 +142,11 @@ pub fn ggml_type_size_bytes(t: GgmlType) -> u64 {
         GgmlType.Q4_K => 144,
         GgmlType.Q5_K => 176,
         GgmlType.Q6_K => 210,
+        GgmlType.IQ2_XXS => 66,
+        GgmlType.IQ2_XS => 74,
+        GgmlType.IQ3_XXS => 98,
+        GgmlType.IQ3_S => 110,
+        GgmlType.IQ2_S => 82,
         GgmlType.IQ4_XS => 136,
         GgmlType.Unknown => 0,
     }

@@ -1,0 +1,93 @@
+namespace inkling
+
+/// Maximum number of tokens drafted per speculative step (`m = 1 + MAX_SPEC_DRAFT = 4`).
+pub const MAX_SPEC_DRAFT: u64 = 3
+
+/// Reusable scratch buffers for zero-RAM Prompt-Lookup / Suffix N-gram speculative decoding.
+/// Allocates `~18 MB` once (for `m <= 4` verification batch + per-token conv checkpoints).
+pub struct SpecScratch {
+    pub max_m: u64
+    pub ps: PrefillScratch
+    pub norm_out: Vec<f32>
+    pub verify_logits: Vec<f32>
+    pub conv_snaps: Vec<f32>
+    pub batch_ids: Vec<u64>
+    pub draft_ids: Vec<u64>
+}
+
+pub fn spec_scratch_new(cfg: InklingConfig, conv_state_len: u64) -> SpecScratch {
+    let max_m = MAX_SPEC_DRAFT + 1
+    SpecScratch {
+        max_m: max_m,
+        ps: prefill_scratch_new(cfg, max_m),
+        norm_out: zeros_f32(max_m * cfg.n_embd),
+        verify_logits: zeros_f32(max_m * cfg.vocab_size_padded),
+        conv_snaps: zeros_f32(max_m * conv_state_len),
+        batch_ids: make_zero_u64s(max_m),
+        draft_ids: make_zero_u64s(MAX_SPEC_DRAFT),
+    }
+}
+
+/// Zero-RAM Prompt-Lookup / Suffix N-gram drafter tuned for SSD-streamed MoE models.
+/// Searches backwards in `history` (recency-first, up to 4096 tokens back) for a high-confidence
+/// matching suffix of length `6`, `5`, or `4` (avoiding noisy 2/3-gram matches that waste extra
+/// MoE expert SSD reads), and writes up to `max_draft` continuation tokens into `out_drafts`.
+pub fn draft_ngram_tokens(history: [u64], max_draft: u64, mut out_drafts: [u64]) -> u64 {
+    let hlen = history.len()
+    if hlen < 5 || max_draft == 0 {
+        return 0
+    }
+    let lim = if max_draft < out_drafts.len() { max_draft } else { out_drafts.len() }
+    let window_start = if hlen > 4096 { hlen - 4096 } else { 0 }
+
+    // Try n = 6, 5, 4 (longest high-confidence suffix match first, most recent occurrence first)
+    for k_idx in 0..3u64 {
+        let n = 6 - k_idx
+        if hlen < n + 1 {
+            continue
+        }
+        let suf_start = hlen - n
+        let scan_hi = suf_start
+        if scan_hi <= window_start {
+            continue
+        }
+        let pos = scan_hi - 1
+        while true {
+            let eq = for j in 0..n {
+                if history[pos + j] != history[suf_start + j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                let avail = hlen - (pos + n)
+                let take = if avail < lim { avail } else { lim }
+                if take > 0 {
+                    for j in 0..take {
+                        out_drafts[j] = history[pos + n + j]
+                    }
+                    return take
+                }
+            }
+            if pos == window_start {
+                break
+            }
+            pos -= 1
+        }
+    }
+    0
+}
+
+/// Greedy argmax over `logits[0..vocab_size]`.
+pub fn argmax_logits(logits: [f32], vocab_size: u64) -> u64 {
+    let best_i: u64 = 0
+    let best_v: f32 = logits[0]
+    for i in 1..vocab_size {
+        if logits[i] > best_v {
+            best_v = logits[i]
+            best_i = i
+        }
+    }
+    best_i
+}

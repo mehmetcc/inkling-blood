@@ -79,11 +79,16 @@ struct PrefillScratch {
     packed_wt: Vec<f32>
 }
 
+fn prefill_max_blocks(cfg: InklingConfig) -> u64 {
+    let step = if cfg.attn_res_block_size > 0 { cfg.attn_res_block_size } else { 1 }
+    (cfg.n_phys + step - 1) / step + 4
+}
+
 fn prefill_scratch_new(cfg: InklingConfig, b: u64) -> PrefillScratch {
     let d = cfg.n_embd
     let n_q = cfg.n_embd_q()
     let n_kv = cfg.n_embd_k_gqa()
-    let max_blocks = cfg.n_phys + 4
+    let max_blocks = prefill_max_blocks(cfg)
     let max_taps = cfg.n_head_kv * cfg.n_shortconv_l_cache
     PrefillScratch {
         cur: zeros_f32(b * d),
@@ -142,6 +147,7 @@ fn run_layer_batch(
     mut kv: KvCache,
     mut sc: ScratchBuffers,
     mut ps: PrefillScratch,
+    mut conv_snaps: [f32],
 ) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
     let cfg = model.cfg
     let d = cfg.n_embd
@@ -154,7 +160,7 @@ fn run_layer_batch(
     let n_conv = cfg.n_shortconv_l_cache
     let eps = cfg.rms_norm_eps
     let n_ff = cfg.n_ff_exp
-    let max_blocks = cfg.n_phys + 4
+    let max_blocks = prefill_max_blocks(cfg)
     let blk_stride = max_blocks * d
     let backend = model.backend
     let use_accel = backend == BackendKind.Metal
@@ -274,6 +280,12 @@ fn run_layer_batch(
     let n_extent: u64 = if is_swa { cfg.sliding_window } else { cfg.n_relative_extent }
     let k_hist_off = kv.conv_offset(il, 0)
     let v_hist_off = kv.conv_offset(il, n_kv)
+    let conv_len_all = kv.conv_state.len()
+    let record_conv = conv_snaps.len() >= m * conv_len_all
+    let past_len = n_conv - 1
+    let kv_conv_span = 2 * n_kv * past_len
+    let d_conv_span = d * past_len
+    let empty_f32: [f32; 0] = []
 
     for t in 0..m {
         let pos = pos0 + t
@@ -284,12 +296,26 @@ fn run_layer_batch(
         let so = t * n_head
 
         if is_swa {
-            causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
-            causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+            if use_accel {
+                MetalHost.accel_short_conv(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, mut kv.conv_state, k_hist_off, empty_f32, n_conv, 0, mut sc.k_conv)
+                MetalHost.accel_short_conv(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, mut kv.conv_state, v_hist_off, empty_f32, n_conv, 0, mut sc.v_conv)
+            } else {
+                causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .None, 0, mut sc.k_conv)
+                causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .None, 0, mut sc.v_conv)
+            }
         } else {
             let tap_o = t * n_taps
-            causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(ps.k_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.k_conv)
-            causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(ps.v_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.v_conv)
+            if use_accel {
+                MetalHost.accel_short_conv(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, mut kv.conv_state, k_hist_off, ps.k_taps[tap_o..(tap_o + n_taps)], n_conv, n_head_kv, mut sc.k_conv)
+                MetalHost.accel_short_conv(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, mut kv.conv_state, v_hist_off, ps.v_taps[tap_o..(tap_o + n_taps)], n_conv, n_head_kv, mut sc.v_conv)
+            } else {
+                causal_short_conv_step(ps.k_raw[kvo..(kvo + n_kv)], l.attn_k_conv, n_conv, mut kv.conv_state, k_hist_off, .Some(ps.k_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.k_conv)
+                causal_short_conv_step(ps.v_raw[kvo..(kvo + n_kv)], l.attn_v_conv, n_conv, mut kv.conv_state, v_hist_off, .Some(ps.v_taps[tap_o..(tap_o + n_taps)]), n_head_kv, mut sc.v_conv)
+            }
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + k_hist_off
+            copy_f32(kv.conv_state[k_hist_off..(k_hist_off + kv_conv_span)], mut conv_snaps[dst_off..(dst_off + kv_conv_span)])
         }
 
         for h in 0..n_head {
@@ -313,7 +339,11 @@ fn run_layer_batch(
         let k_start = kv.window_start(il, pos)
         let k_end = pos + 1
         for kh in 0..n_head_kv {
-            kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+            if use_accel {
+                kv.read_head_window_accel(il, kh, k_start, k_end, mut sc.kv_k_win, mut sc.kv_v_win)
+            } else {
+                kv.read_head_window(il, kh, k_start, k_end, mut sc.kv_k_row, mut sc.kv_v_row, mut sc.kv_k_win, mut sc.kv_v_win)
+            }
             for g in 0..gqa_ratio {
                 let h = kh * gqa_ratio + g
                 let q_off = qo + h * hd
@@ -372,7 +402,15 @@ fn run_layer_batch(
         let to = t * d
         let bo = t * blk_stride
         let mo = t * d * 4
-        causal_short_conv_step(ps.o_proj[to..(to + d)], l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+        if use_accel {
+            MetalHost.accel_short_conv(ps.o_proj[to..(to + d)], l.attn_post_conv, mut kv.conv_state, ap_off, empty_f32, n_conv, 0, mut sc.attn_post)
+        } else {
+            causal_short_conv_step(ps.o_proj[to..(to + d)], l.attn_post_conv, n_conv, mut kv.conv_state, ap_off, .None, 0, mut sc.attn_post)
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + ap_off
+            copy_f32(kv.conv_state[ap_off..(ap_off + d_conv_span)], mut conv_snaps[dst_off..(dst_off + d_conv_span)])
+        }
         if (ip % cfg.attn_res_block_size) == 0 {
             let b_off = bo + n_blocks * d
             copy_f32(ps.inp_sa[to..(to + d)], mut ps.blocks[b_off..(b_off + d)])
@@ -560,7 +598,15 @@ fn run_layer_batch(
     let fp_off = kv.conv_offset(il, 2 * n_kv + d)
     for t in 0..m {
         let to = t * d
-        causal_short_conv_step(ps.moe_accum[to..(to + d)], l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+        if use_accel {
+            MetalHost.accel_short_conv(ps.moe_accum[to..(to + d)], l.ffn_post_conv, mut kv.conv_state, fp_off, empty_f32, n_conv, 0, mut sc.ffn_post)
+        } else {
+            causal_short_conv_step(ps.moe_accum[to..(to + d)], l.ffn_post_conv, n_conv, mut kv.conv_state, fp_off, .None, 0, mut sc.ffn_post)
+        }
+        if record_conv {
+            let dst_off = t * conv_len_all + fp_off
+            copy_f32(kv.conv_state[fp_off..(fp_off + d_conv_span)], mut conv_snaps[dst_off..(dst_off + d_conv_span)])
+        }
         for i in 0..d {
             ps.cur[to + i] = ps.ffn_inp[to + i] + sc.ffn_post[i]
         }
@@ -568,9 +614,124 @@ fn run_layer_batch(
     next_n_blocks
 }
 
+/// Core chunk runner shared by both `forward_prefill_batch_at` and `forward_verify_batch`.
+/// Returns the final `n_blocks` count.
+priv fn run_chunk_layers(
+    model: InklingModel,
+    token_ids: [u64],
+    pos0: u64,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+    mut ps: PrefillScratch,
+    mut conv_snaps: [f32],
+) -> u64 needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let m = token_ids.len()
+    let cfg = model.cfg
+    let d = cfg.n_embd
+    let eps = cfg.rms_norm_eps
+    let max_blocks = prefill_max_blocks(cfg)
+    let blk_stride = max_blocks * d
+    let use_accel = model.backend == BackendKind.Metal
+
+    for t in 0..m {
+        let tid = token_ids[t]
+        let emb_row_raw = std.sys.Fs.read_exact_at(fd, model.tok_embd_abs_off + tid * model.tok_embd_row_bytes, model.tok_embd_row_bytes)?
+        load_row_typed(model.tok_embd_ty, emb_row_raw, 0, d, mut sc.ctrl_tmp)
+        let to = t * d
+        if use_accel {
+            MetalHost.accel_rms_norm(sc.ctrl_tmp, model.tok_norm, mut ps.cur[to..(to + d)], eps)
+        } else {
+            rms_norm(sc.ctrl_tmp, model.tok_norm, eps, mut ps.cur[to..(to + d)])
+        }
+    }
+
+    let n_blocks: u64 = 0
+    if cfg.loop_cfg.enabled {
+        let start = cfg.loop_cfg.core_start
+        let end = cfg.loop_cfg.core_end
+        let n_passes = cfg.loop_cfg.n_passes
+
+        for il in 0..start {
+            n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps, mut conv_snaps)?
+        }
+
+        copy_f32(ps.cur[0..(m * d)], mut ps.prelude_cur[0..(m * d)])
+        let prelude_nb = n_blocks
+        for t in 0..m {
+            let bo = t * blk_stride
+            copy_f32(ps.blocks[bo..(bo + prelude_nb * d)], mut ps.prelude_blocks[bo..(bo + prelude_nb * d)])
+        }
+        let prev_bank_nb: u64 = 0
+
+        for pass in 0..n_passes {
+            if pass > 0 {
+                let bank_start = prelude_nb + 1
+                prev_bank_nb = if n_blocks > bank_start { n_blocks - bank_start } else { 0 }
+                for t in 0..m {
+                    let bo = t * blk_stride
+                    if prev_bank_nb > 0 {
+                        copy_f32(ps.blocks[(bo + bank_start * d)..(bo + n_blocks * d)], mut ps.prev_bank[bo..(bo + prev_bank_nb * d)])
+                    }
+                    copy_f32(ps.cur[(t * d)..((t + 1) * d)], mut ps.prev_out[(t * d)..((t + 1) * d)])
+                    copy_f32(ps.prelude_cur[(t * d)..((t + 1) * d)], mut ps.cur[(t * d)..((t + 1) * d)])
+                    copy_f32(ps.prelude_blocks[bo..(bo + prelude_nb * d)], mut ps.blocks[bo..(bo + prelude_nb * d)])
+                }
+                n_blocks = prelude_nb
+            }
+            for ip in start..end {
+                let il = cfg.core_slot(pass, ip)
+                if pass > 0 {
+                    for t in 0..m {
+                        let bo = t * blk_stride
+                        let to = t * d
+                        let mo = t * d * 4
+                        if use_accel {
+                            MetalHost.accel_attn_res_mix(
+                                ps.prev_bank[bo..(bo + prev_bank_nb * d)],
+                                ps.prev_out[to..(to + d)],
+                                model.layers[ip].loop_w.msg_query,
+                                mut ps.msg_out[mo..(mo + 4 * d)],
+                                prev_bank_nb,
+                                d,
+                                4,
+                                eps,
+                            )
+                        } else {
+                            attn_res_mix(
+                                ps.prev_bank[bo..(bo + prev_bank_nb * d)],
+                                prev_bank_nb,
+                                ps.prev_out[to..(to + d)],
+                                d,
+                                model.layers[ip].loop_w.msg_query,
+                                4,
+                                eps,
+                                mut sc.norm_scratch,
+                                mut sc.score_scratch,
+                                mut ps.msg_out[mo..(mo + 4 * d)],
+                            )
+                        }
+                    }
+                }
+                n_blocks = run_layer_batch(model, il, ip, pos0, m, n_blocks, pass > 0, fd, mut ec, mut kv, mut sc, mut ps, mut conv_snaps)?
+            }
+        }
+
+        for il in end..cfg.n_phys {
+            n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps, mut conv_snaps)?
+        }
+    } else {
+        for il in 0..cfg.n_phys {
+            n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps, mut conv_snaps)?
+        }
+    }
+    n_blocks
+}
+
 /// Batched prompt prefill across `prompt_ids` starting at KV position `start_pos`
-/// (chunked in batches of up to 32 tokens). When `compute_final_logits` is true,
-/// computes logits for the FINAL token into `sc.logits`.
+/// (chunked in batches of up to 256 tokens so cold MoE experts are read at most ONCE per chunk).
+/// When `compute_final_logits` is true, computes logits for the FINAL token into `sc.logits`.
 pub fn forward_prefill_batch_at(
     model: InklingModel,
     prompt_ids: [u64],
@@ -585,114 +746,23 @@ pub fn forward_prefill_batch_at(
     if n_total == 0 {
         return
     }
-    let chunk_max: u64 = 32
+    let chunk_max: u64 = 256
     let alloc_b = if n_total < chunk_max { n_total } else { chunk_max }
     let ps = prefill_scratch_new(model.cfg, alloc_b)
     let cfg = model.cfg
     let d = cfg.n_embd
     let eps = cfg.rms_norm_eps
-    let max_blocks = cfg.n_phys + 4
+    let max_blocks = prefill_max_blocks(cfg)
     let blk_stride = max_blocks * d
     let use_accel = model.backend == BackendKind.Metal
+    let no_conv_snaps: Vec<f32> = []
 
     let rel_pos: u64 = 0
     while rel_pos < n_total {
         let m = if n_total - rel_pos < chunk_max { n_total - rel_pos } else { chunk_max }
         let pos0 = start_pos + rel_pos
         let is_final_chunk = (rel_pos + m) == n_total
-
-        // Load embeddings + RMSNorm for all `m` tokens in this chunk
-        for t in 0..m {
-            let tid = prompt_ids[rel_pos + t]
-            let emb_row_raw = std.sys.Fs.read_exact_at(fd, model.tok_embd_abs_off + tid * model.tok_embd_row_bytes, model.tok_embd_row_bytes)?
-            load_row_typed(model.tok_embd_ty, emb_row_raw, 0, d, mut sc.ctrl_tmp)
-            let to = t * d
-            if use_accel {
-                MetalHost.accel_rms_norm(sc.ctrl_tmp, model.tok_norm, mut ps.cur[to..(to + d)], eps)
-            } else {
-                rms_norm(sc.ctrl_tmp, model.tok_norm, eps, mut ps.cur[to..(to + d)])
-            }
-        }
-
-        let n_blocks: u64 = 0
-        if cfg.loop_cfg.enabled {
-            let start = cfg.loop_cfg.core_start
-            let end = cfg.loop_cfg.core_end
-            let n_passes = cfg.loop_cfg.n_passes
-
-            for il in 0..start {
-                n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps)?
-            }
-
-            copy_f32(ps.cur[0..(m * d)], mut ps.prelude_cur[0..(m * d)])
-            let prelude_nb = n_blocks
-            for t in 0..m {
-                let bo = t * blk_stride
-                copy_f32(ps.blocks[bo..(bo + prelude_nb * d)], mut ps.prelude_blocks[bo..(bo + prelude_nb * d)])
-            }
-            let prev_bank_nb: u64 = 0
-
-            for pass in 0..n_passes {
-                if pass > 0 {
-                    let bank_start = prelude_nb + 1
-                    prev_bank_nb = if n_blocks > bank_start { n_blocks - bank_start } else { 0 }
-                    for t in 0..m {
-                        let bo = t * blk_stride
-                        if prev_bank_nb > 0 {
-                            copy_f32(ps.blocks[(bo + bank_start * d)..(bo + n_blocks * d)], mut ps.prev_bank[bo..(bo + prev_bank_nb * d)])
-                        }
-                        copy_f32(ps.cur[(t * d)..((t + 1) * d)], mut ps.prev_out[(t * d)..((t + 1) * d)])
-                        copy_f32(ps.prelude_cur[(t * d)..((t + 1) * d)], mut ps.cur[(t * d)..((t + 1) * d)])
-                        copy_f32(ps.prelude_blocks[bo..(bo + prelude_nb * d)], mut ps.blocks[bo..(bo + prelude_nb * d)])
-                    }
-                    n_blocks = prelude_nb
-                }
-                for ip in start..end {
-                    let il = cfg.core_slot(pass, ip)
-                    if pass > 0 {
-                        for t in 0..m {
-                            let bo = t * blk_stride
-                            let to = t * d
-                            let mo = t * d * 4
-                            if use_accel {
-                                MetalHost.accel_attn_res_mix(
-                                    ps.prev_bank[bo..(bo + prev_bank_nb * d)],
-                                    ps.prev_out[to..(to + d)],
-                                    model.layers[ip].loop_w.msg_query,
-                                    mut ps.msg_out[mo..(mo + 4 * d)],
-                                    prev_bank_nb,
-                                    d,
-                                    4,
-                                    eps,
-                                )
-                            } else {
-                                attn_res_mix(
-                                    ps.prev_bank[bo..(bo + prev_bank_nb * d)],
-                                    prev_bank_nb,
-                                    ps.prev_out[to..(to + d)],
-                                    d,
-                                    model.layers[ip].loop_w.msg_query,
-                                    4,
-                                    eps,
-                                    mut sc.norm_scratch,
-                                    mut sc.score_scratch,
-                                    mut ps.msg_out[mo..(mo + 4 * d)],
-                                )
-                            }
-                        }
-                    }
-                    n_blocks = run_layer_batch(model, il, ip, pos0, m, n_blocks, pass > 0, fd, mut ec, mut kv, mut sc, mut ps)?
-                }
-            }
-
-            for il in end..cfg.n_phys {
-                n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps)?
-            }
-        } else {
-            for il in 0..cfg.n_phys {
-                n_blocks = run_layer_batch(model, il, il, pos0, m, n_blocks, false, fd, mut ec, mut kv, mut sc, mut ps)?
-            }
-        }
+        let n_blocks = run_chunk_layers(model, prompt_ids[rel_pos..(rel_pos + m)], pos0, fd, mut ec, mut kv, mut sc, mut ps, mut no_conv_snaps)?
 
         if is_final_chunk && compute_final_logits {
             let last = m - 1
@@ -715,6 +785,56 @@ pub fn forward_prefill_batch_at(
             }
         }
         rel_pos += m
+    }
+}
+
+/// Speculative verification forward pass for `m <= spec.max_m` tokens (`[t0, draft_1, ..., draft_k]`):
+/// runs ONE batched GPU+SSD pass, captures exact per-token `conv_state` snapshots into
+/// `spec.conv_snaps`, and computes logits for ALL `m` tokens into `spec.verify_logits`!
+pub fn forward_verify_batch(
+    model: InklingModel,
+    batch_ids: [u64],
+    start_pos: u64,
+    fd: std.os.Fd,
+    mut ec: ExpertCache,
+    mut kv: KvCache,
+    mut sc: ScratchBuffers,
+    mut spec: SpecScratch,
+) needs { std.sys.Fs, MetalHost } fails { std.sys.IoError, GgufError } {
+    let m = batch_ids.len()
+    if m == 0 || m > spec.max_m {
+        return
+    }
+    let cfg = model.cfg
+    let d = cfg.n_embd
+    let eps = cfg.rms_norm_eps
+    let max_blocks = prefill_max_blocks(cfg)
+    let blk_stride = max_blocks * d
+    let use_accel = model.backend == BackendKind.Metal
+    let n_blocks = run_chunk_layers(model, batch_ids, start_pos, fd, mut ec, mut kv, mut sc, mut spec.ps, mut spec.conv_snaps)?
+
+    for t in 0..m {
+        let lo = t * d
+        let bo = t * blk_stride
+        if use_accel {
+            MetalHost.accel_attn_res_mix(spec.ps.blocks[bo..(bo + n_blocks * d)], spec.ps.cur[lo..(lo + d)], model.output_res_query, mut sc.mix_out, n_blocks, d, 1, eps)
+            MetalHost.accel_rms_norm(sc.mix_out[0..d], model.output_norm, mut spec.norm_out[lo..(lo + d)], eps)
+        } else {
+            attn_res_mix(spec.ps.blocks[bo..(bo + n_blocks * d)], n_blocks, spec.ps.cur[lo..(lo + d)], d, model.output_res_query, 1, eps, mut sc.norm_scratch, mut sc.score_scratch, mut sc.mix_out)
+            rms_norm(sc.mix_out[0..d], model.output_norm, eps, mut spec.norm_out[lo..(lo + d)])
+        }
+    }
+    let v_pad = cfg.vocab_size_padded
+    dispatch_qmat_batch(model.backend, model.output, m, spec.norm_out[0..(m * d)], mut spec.verify_logits[0..(m * v_pad)])
+    if cfg.final_logit_softcap > 0.0 {
+        let cap = cfg.final_logit_softcap
+        let inv = 1.0 / cap
+        for t in 0..m {
+            let vo = t * v_pad
+            for i in 0..cfg.vocab_size_unpadded {
+                spec.verify_logits[vo + i] = cap * tanh_f32(spec.verify_logits[vo + i] * inv)
+            }
+        }
     }
 }
 
