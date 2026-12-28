@@ -27,7 +27,7 @@
 
 > [!IMPORTANT]
 > ### TL;DR
-> shit works on my crapbook M3 Air with 16 gigs of RAM faster than llama.cpp. Still slow as fuck with handful of tokens/second.
+> Shit works on my crapbook M3 Air with 16 gigs of RAM faster than llama.cpp. Still slow as fuck with handful of tokens/second. Makes sure the engine doesn't fry your SSD also.
 
 ---
 
