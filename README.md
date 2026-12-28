@@ -212,12 +212,12 @@ Head-to-head on **Apple M3 (8 CPU / 10 GPU cores, 16 GB unified memory)** runnin
 | Metric | `llama.cpp` (default) | `llama.cpp` (`--load-mode none --cache-type-k/v q4_0`) | `inkling-blood` (`--expert-cache-mb 4000`, `--kv f16`, `--no-spec`) | `inkling-blood` (64-tok `--chat` / `serve` w/ spec) |
 |---|---:|---:|---:|---:|
 | **Greedy Token Parity (32 tok)** | Reference | Exact match | **100% token-for-token identical** | Coherent chat / code |
-| **Model Load Time** | `25.87 s` | `22.33 s` | **`0.84 s`** (**27–31× faster**) | **`0.79–0.85 s`** |
-| **Prompt Eval** | `0.53 tok/s` | `0.69 tok/s` | **`2.5–3.6 tok/s`** (**4.7–6.8× faster**) | **`12.1 tok/s`** cold / **`123.7 tok/s`** LCP hit |
-| **Token Generation** | `0.33 tok/s` | `0.73 tok/s` | **`4.4 tok/s`** (**6.0–13.3× faster**, no spec!) | **`4.5–6.25 tok/s`** |
-| **Total Wall-Clock (32 tok)** | `144.90 s` | `75.22 s` | **`9.2 s`** (**8.2–15.7× faster**) | — |
-| **Peak Physical Memory** | `2.14 GB` (759K page faults) | **`16.07 GB`** (100% of RAM) | **`6.05 GB`** (`pressure = 1`, green!) | **`5.12–7.29 GB`** (`pressure = 1`) |
-| **macOS Swap Delta** | `+650 MB` (+1 GB swap file) | **`+4,564 MB`** (+6.1 GB swap files) | **`0 MB`** (0 new swap files) | **`0 MB`** |
+| **Model Load Time** | `25.87 s` | `22.33 s` | **`0.98 s`** (**23–26× faster**) | **`0.79–0.85 s`** |
+| **Prompt Eval** | `0.53 tok/s` | `0.69 tok/s` | **`2.2–3.6 tok/s`** (**3.2–6.8× faster**) | **`12.1 tok/s`** cold / **`123.7 tok/s`** LCP hit |
+| **Token Generation** | `0.33 tok/s` | `0.73 tok/s` | **`4.5 tok/s`** (**6.2–13.6× faster**, no spec!) | **`4.5–6.25 tok/s`** |
+| **Full Process Wall-Clock (`/usr/bin/time -l`, 32 tok)** | `144.90 s` | `75.22 s` | **`10.69 s`** (**7.0–13.6× faster**) | — |
+| **Peak Physical Memory (`/usr/bin/time -l`)** | `2.14 GB` (759K page faults) | **`16.07 GB`** (100% of RAM) | **`6.35 GB`** (`phys=6.05 GB`, `42` faults, `pressure=1`) | **`5.12–7.29 GB`** (`pressure=1`) |
+| **macOS Swap Delta** | `+650 MB` (+1 GB swap file) | **`+4,564 MB`** (+6.1 GB swap files) | **`-16 MB`** (0 new swap files) | **`0 MB`** |
 
 Production kernel microbenchmarks (`./inkling bench --backend metal`):
 - `lm_head` (`Q6_K`, `NR=2`, `201024×2304`, 362.3 MB): **`4.79 ms/op` (`79.1 GB/s`)**
